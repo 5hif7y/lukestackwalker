@@ -17,5 +17,26 @@ Before the migration to a unified `CMake + libnativegui` architecture, the upstr
 2. **`liblukesw-linux` (`src/platform/linux/`)** — Pluggable `ISamplerBackend`:
    - **Primary backend:** `perf_event_open(2)` (`PERF_COUNT_SW_CPU_CLOCK`, `exclude_kernel = 1`, `mmap` ring buffer, `PERF_SAMPLE_REGS_USER | PERF_SAMPLE_STACK_USER`) + offline DWARF CFI unwinding via `libdwfl` (`elfutils`) + `libdebuginfod` (`https://debuginfod.archlinux.org`) + `abi::__cxa_demangle`.
    - **Secondary backend:** `ptrace` (`PTRACE_SEIZE` / `PTRACE_INTERRUPT`) + `libdwfl` for wall-clock / sleeping-thread profiling and restricted-`perf` fallback.
-3. **`lukesw-profiler` (`src/cli/`)** — Standalone CLI profiler and optional out-of-process helper (communicating via POSIX `shm_open` + pipes so optional `cap_perfmon` / `cap_sys_ptrace` never need to be granted to the GUI binary).
+3. **`lukesw-profiler` (`src/cli/`)** — Standalone CLI profiler (`-in`, `-out`, `-pid`, `--exe`, `--args`, `--time`, `--freq`, `--backend perf|ptrace`).
 4. **`lukesw-gui` (`src/ui/`)** — Native desktop GUI built on `third_party/libnativegui` (X11/XWayland, FreeType + HarfBuzz) and system **Graphviz** (`libgvc` + `libcgraph`).
+
+## Building & Running on Arch Linux
+
+```bash
+# Dependencies
+sudo pacman -S --needed cmake ninja pkgconf elfutils graphviz libx11 freetype2 harfbuzz
+
+# Configure, build, and run automated tests (perf_event_open + ptrace + core I/O)
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+ctest --test-dir build --output-on-failure
+
+# CLI profiling
+./build/lukesw-profiler --exe /path/to/binary --time 5 --backend perf -out profile.lsd
+./build/lukesw-profiler --exe /path/to/binary --time 5 --backend ptrace -out profile_ptrace.lsd
+
+# GUI (also supports opening .lsd / .lsp from the command line)
+./build/lukesw-gui profile.lsd
+```
+
+Packaging recipes for Arch Linux live in `packaging/arch/` (`PKGBUILD`, `lukestackwalker.desktop`, `lukestackwalker.install`).

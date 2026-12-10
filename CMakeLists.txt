@@ -47,7 +47,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 # Linux profiling backend (perf_event_open + ptrace + libdwfl + libdebuginfod)
-if(UNIX AND NOT APPLE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/platform/linux/perf_sampler.cpp")
+if(UNIX AND NOT APPLE)
     add_library(lukesw_linux STATIC
         src/platform/linux/procfs.cpp
         src/platform/linux/symbol_resolver.cpp
@@ -60,27 +60,23 @@ if(UNIX AND NOT APPLE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/platform/linux
         target_compile_options(lukesw_linux PRIVATE -Wall -Wextra)
     endif()
 
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/cli/main_cli.cpp")
-        add_executable(lukesw-profiler src/cli/main_cli.cpp)
-        target_link_libraries(lukesw-profiler PRIVATE lukesw_linux)
-        install(TARGETS lukesw-profiler RUNTIME DESTINATION bin)
-    endif()
+    add_executable(lukesw-profiler src/cli/main_cli.cpp)
+    target_link_libraries(lukesw-profiler PRIVATE lukesw_linux)
+    install(TARGETS lukesw-profiler RUNTIME DESTINATION bin)
 
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/main_gui.cpp")
-        add_executable(lukesw-gui
-            src/ui/main_gui.cpp
-            src/ui/syntax_lexer.cpp
-            src/ui/results_table.cpp
-            src/ui/code_panel.cpp
-            src/ui/callgraph_view.cpp
-            src/ui/dialogs.cpp
-        )
-        target_link_libraries(lukesw-gui PRIVATE lukesw_linux nativegui)
-        if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-            target_compile_options(lukesw-gui PRIVATE -Wall -Wextra)
-        endif()
-        install(TARGETS lukesw-gui RUNTIME DESTINATION bin)
+    add_executable(lukesw-gui
+        src/ui/main_gui.cpp
+        src/ui/syntax_lexer.cpp
+        src/ui/results_table.cpp
+        src/ui/code_panel.cpp
+        src/ui/callgraph_view.cpp
+        src/ui/dialogs.cpp
+    )
+    target_link_libraries(lukesw-gui PRIVATE lukesw_linux nativegui)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(lukesw-gui PRIVATE -Wall -Wextra)
     endif()
+    install(TARGETS lukesw-gui RUNTIME DESTINATION bin)
 endif()
 
 if(LUKESW_BUILD_TESTS)
@@ -89,7 +85,7 @@ if(LUKESW_BUILD_TESTS)
     target_link_libraries(test_core_io PRIVATE lukesw_core)
     add_test(NAME test_core_io COMMAND test_core_io)
 
-    if(TARGET lukesw_linux AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_linux_samplers.cpp")
+    if(TARGET lukesw_linux)
         add_executable(test_sampler_target tests/test_sampler_target.cpp)
         target_compile_options(test_sampler_target PRIVATE -g -O2 -fno-inline)
         target_link_libraries(test_sampler_target PRIVATE Threads::Threads)

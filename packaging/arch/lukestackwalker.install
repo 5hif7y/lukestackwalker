@@ -1,0 +1,27 @@
+post_install() {
+  cat << 'EOF'
+==> Luke Stackwalker for Arch Linux installed:
+    - GUI: /usr/bin/lukesw-gui
+    - CLI: /usr/bin/lukesw-profiler
+
+==> Permissions for attaching to running processes:
+    Launching child processes works out-of-the-box without root.
+    To attach to arbitrary running processes or sample kernel symbols,
+    you can optionally grant capabilities (instead of running as root):
+
+      sudo setcap cap_perfmon,cap_sys_ptrace=ep /usr/bin/lukesw-profiler
+      sudo setcap cap_perfmon,cap_sys_ptrace=ep /usr/bin/lukesw-gui
+
+    Or temporarily relax sysctls for the current boot:
+      sudo sysctl kernel.perf_event_paranoid=1
+      sudo sysctl kernel.yama.ptrace_scope=0
+
+==> Arch Linux debug symbols (debuginfod):
+    Arch ships DEBUGINFOD_URLS="https://debuginfod.archlinux.org" by default.
+    Luke Stackwalker automatically uses libdebuginfod when enabled in project settings.
+EOF
+}
+
+post_upgrade() {
+  post_install
+}

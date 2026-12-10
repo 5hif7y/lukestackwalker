@@ -295,7 +295,7 @@ bool launch_target_process(const ProfilerSettings& settings,
     if (wait_for_parent_go) {
         close(go_pipe[0]);
         out.go_pipe_write = go_pipe[1];
-    } else {
+    } else if (!ptrace_traceme) {
         int child_errno = 0;
         if (read(err_pipe[0], &child_errno, sizeof(child_errno)) == sizeof(child_errno)) {
             int st = 0;

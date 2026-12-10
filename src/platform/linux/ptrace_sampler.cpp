@@ -1,16 +1,438 @@
 #include "platform/linux/ptrace_sampler.hpp"
 #include "platform/linux/perf_sampler.hpp"
+#include "platform/linux/procfs.hpp"
+#include "platform/linux/symbol_resolver.hpp"
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <csignal>
+#include <cstdio>
+#include <cstring>
+#include <elfutils/libdwfl.h>
+#include <map>
+#include <set>
+#include <sys/ptrace.h>
+#include <sys/wait.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
 
 namespace lukesw {
 
-bool PtraceSampler::run(const ProfilerSettings&,
-                        uint32_t,
+namespace {
+
+struct ThreadTimeTrack {
+    ThreadTimes start{};
+    ThreadTimes end{};
+    int64_t first_ms = 0;
+    int64_t last_ms = 0;
+    bool initialized = false;
+};
+
+void snapshot_thread_times(pid_t pid, std::map<pid_t, ThreadTimeTrack>& tracks) {
+    int64_t now = monotonic_ms();
+    for (pid_t tid : list_process_threads(pid)) {
+        ThreadTimes t{};
+        if (!read_thread_times(pid, tid, t)) continue;
+        auto& tr = tracks[tid];
+        if (!tr.initialized) {
+            tr.start = t;
+            tr.first_ms = now;
+            tr.initialized = true;
+        }
+        tr.end = t;
+        tr.last_ms = now;
+    }
+}
+
+struct FrameCollectCtx {
+    std::vector<uint64_t> pcs;
+    int max_depth = 0;
+};
+
+int dwfl_frame_cb(Dwfl_Frame* frame, void* arg) {
+    auto* ctx = static_cast<FrameCollectCtx*>(arg);
+    Dwarf_Addr pc = 0;
+    bool is_activation = false;
+    if (!dwfl_frame_pc(frame, &pc, &is_activation)) {
+        return DWARF_CB_ABORT;
+    }
+    if (pc == 0) return DWARF_CB_ABORT;
+    if (!is_activation && !ctx->pcs.empty() && pc > 0) {
+        pc -= 1;
+    }
+    ctx->pcs.push_back(static_cast<uint64_t>(pc));
+    if (ctx->max_depth > 0 && static_cast<int>(ctx->pcs.size()) >= ctx->max_depth) {
+        return DWARF_CB_ABORT;
+    }
+    return DWARF_CB_OK;
+}
+
+// Wait with a short bounded spin/sleep for a ptrace-stopped TID to report status.
+// Returns:  1 = stopped (out_status valid), 0 = timed out, -1 = exited/gone.
+int wait_tid_stopped(pid_t tid, int& out_status, int max_wait_us) {
+    int waited = 0;
+    while (waited <= max_wait_us) {
+        int st = 0;
+        pid_t r = waitpid(tid, &st, __WALL | WNOHANG);
+        if (r == tid) {
+            out_status = st;
+            if (WIFEXITED(st) || WIFSIGNALED(st)) return -1;
+            if (WIFSTOPPED(st)) return 1;
+            return 0;
+        }
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return -1; // ECHILD
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+        waited += 100;
+    }
+    return 0;
+}
+
+int signal_to_forward_on_resume(int wait_status) {
+    if (!WIFSTOPPED(wait_status)) return 0;
+    const int event = (wait_status >> 16) & 0xFFFF;
+    if (event != 0) return 0; // PTRACE_EVENT_STOP / CLONE / EXIT / etc.
+    const int sig = WSTOPSIG(wait_status);
+    if (sig == SIGTRAP) return 0;
+    return sig;
+}
+
+} // namespace
+
+bool PtraceSampler::run(const ProfilerSettings& settings,
+                        uint32_t attach_pid,
                         SamplingProgress& progress,
-                        ProfileData&,
+                        ProfileData& out_profile,
                         const LogCallback& log) {
-    if (log) log(true, "PtraceSampler not implemented yet (scheduled for Phase 5).");
+    progress.reset();
+    out_profile.clear();
+
+    auto emit = [&](bool err, const std::string& msg) {
+        if (log) log(err, msg);
+    };
+
+    pid_t target_pid = -1;
+    LaunchedChild child{};
+    bool we_launched = false;
+
+    if (settings.attach_to_process) {
+        if (attach_pid == 0) {
+            emit(true, "Attach mode selected but no target PID was specified.");
+            progress.finished_sampling = true;
+            return false;
+        }
+        target_pid = static_cast<pid_t>(attach_pid);
+        if (!is_process_alive(target_pid)) {
+            emit(true, "Target PID " + std::to_string(target_pid) + " is not running.");
+            progress.finished_sampling = true;
+            return false;
+        }
+        emit(false, "Attaching (ptrace + libdwfl) to PID " + std::to_string(target_pid) + "...");
+    } else {
+        std::string err;
+        if (!launch_target_process(settings, /*wait_for_parent_go=*/true, /*ptrace_traceme=*/false, child, err)) {
+            emit(true, "Failed to launch target: " + err);
+            progress.finished_sampling = true;
+            return false;
+        }
+        target_pid = child.pid;
+        we_launched = true;
+        emit(false, "Launching target (ptrace + libdwfl): " + settings.executable);
+    }
+
+    std::set<pid_t> seized_tids;
+
+    auto detach_all = [&]() {
+        for (pid_t tid : seized_tids) {
+            int st = 0;
+            pid_t r = waitpid(tid, &st, __WALL | WNOHANG);
+            if (r == 0) {
+                if (ptrace(PTRACE_INTERRUPT, tid, 0, 0) == 0) {
+                    wait_tid_stopped(tid, st, 5000);
+                }
+            }
+            ptrace(PTRACE_DETACH, tid, 0, 0);
+        }
+        seized_tids.clear();
+    };
+
+    auto cleanup_all = [&]() {
+        if (child.go_pipe_write >= 0) {
+            close(child.go_pipe_write);
+            child.go_pipe_write = -1;
+        }
+        if (we_launched && target_pid > 0) {
+            detach_all();
+            kill(target_pid, SIGTERM);
+            for (int i = 0; i < 10; ++i) {
+                int st = 0;
+                if (waitpid(target_pid, &st, WNOHANG) == target_pid) {
+                    target_pid = -1;
+                    return;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            kill(target_pid, SIGKILL);
+            int st = 0;
+            waitpid(target_pid, &st, 0);
+            target_pid = -1;
+        } else {
+            detach_all();
+        }
+    };
+
+    // Release launched child so execve and dynamic linker run cleanly
+    if (we_launched && child.go_pipe_write >= 0) {
+        close(child.go_pipe_write);
+        child.go_pipe_write = -1;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        int st = 0;
+        if (waitpid(target_pid, &st, WNOHANG) == target_pid) {
+            emit(true, "Target executable exited immediately (check binary path/libraries).");
+            target_pid = -1;
+            progress.finished_sampling = true;
+            return false;
+        }
+    }
+
+    // Start delay / manual start control
+    const int start_delay = settings.sampling_start_delay;
+    if (start_delay == ProfilerSettings::SAMPLINGTIME_MANUALCONTROL) {
+        progress.seconds_left_to_start = start_delay;
+        while (!progress.started_sampling.load() && !progress.finished_sampling.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            if (!is_process_alive(target_pid)) {
+                emit(true, "Target exited before sampling started.");
+                progress.finished_sampling = true;
+                break;
+            }
+        }
+    } else if (start_delay > 0) {
+        int64_t end_wait = monotonic_ms() + static_cast<int64_t>(start_delay) * 1000LL;
+        while (monotonic_ms() < end_wait && !progress.started_sampling.load() && !progress.finished_sampling.load()) {
+            progress.seconds_left_to_start = static_cast<int>((end_wait - monotonic_ms() + 999) / 1000);
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+    }
+    progress.seconds_left_to_start = 0;
+    progress.started_sampling = true;
+
+    if (progress.finished_sampling.load()) {
+        cleanup_all();
+        return false;
+    }
+
+    // Initialize libdwfl + libdebuginfod for the target process
+    SymbolResolver resolver;
+    if (!resolver.init_for_process(target_pid, settings, progress, log)) {
+        cleanup_all();
+        progress.finished_sampling = true;
+        return false;
+    }
+    if (progress.finished_sampling.load()) {
+        cleanup_all();
+        return false;
+    }
+
+    // Attach libdwfl Linux /proc unwinding backend (we handle ptrace stop/resume per TID)
+    if (dwfl_linux_proc_attach(resolver.raw_dwfl(), target_pid, /*assume_ptrace_stopped=*/true) != 0) {
+        emit(true, std::string("dwfl_linux_proc_attach failed: ") + (dwfl_errmsg(-1) ? dwfl_errmsg(-1) : "unknown"));
+        cleanup_all();
+        progress.finished_sampling = true;
+        return false;
+    }
+
+    auto seize_tid = [&](pid_t tid) -> bool {
+        if (seized_tids.count(tid)) return true;
+        if (ptrace(PTRACE_SEIZE, tid, 0, 0) != 0) {
+            return false;
+        }
+        seized_tids.insert(tid);
+        return true;
+    };
+
+    // Seize all currently running threads of the target process
+    bool any_seized = false;
+    int last_errno = 0;
+    for (pid_t tid : list_process_threads(target_pid)) {
+        if (seize_tid(tid)) {
+            any_seized = true;
+        } else {
+            last_errno = errno;
+        }
+    }
+    if (!any_seized) {
+        emit(true, std::string("ptrace(PTRACE_SEIZE) failed: ") + std::strerror(last_errno) +
+                       " (check /proc/sys/kernel/yama/ptrace_scope or grant CAP_SYS_PTRACE)");
+        cleanup_all();
+        progress.finished_sampling = true;
+        return false;
+    }
+
+    std::map<pid_t, ThreadTimeTrack> time_tracks;
+    snapshot_thread_times(target_pid, time_tracks);
+
+    const bool manual_duration = (settings.sampling_time == ProfilerSettings::SAMPLINGTIME_MANUALCONTROL);
+    const int period_us = std::clamp(1000000 / std::max(1, settings.sample_freq_hz), 1000, 100000);
+    int64_t sample_start_ms = monotonic_ms();
+    int64_t end_ms = manual_duration ? 0 : (sample_start_ms + static_cast<int64_t>(settings.sampling_time) * 1000LL);
+    progress.seconds_left_to_profile = settings.sampling_time;
+
+    int64_t last_refresh_ms = sample_start_ms;
+    int64_t last_maps_ms = sample_start_ms;
+    bool currently_paused = false;
+    bool target_exited = false;
+
+    while (!progress.finished_sampling.load()) {
+        bool want_pause = progress.sampling_paused.load();
+        if (want_pause != currently_paused) {
+            currently_paused = want_pause;
+            if (!want_pause && !manual_duration) {
+                end_ms = monotonic_ms() + static_cast<int64_t>(progress.seconds_left_to_profile.load()) * 1000LL;
+            }
+        }
+
+        if (currently_paused) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            continue;
+        }
+
+        const auto sweep_begin = std::chrono::steady_clock::now();
+
+        // Sample every seized TID with PTRACE_INTERRUPT -> dwfl_getthread_frames -> PTRACE_CONT
+        std::vector<pid_t> current_tids(seized_tids.begin(), seized_tids.end());
+        for (pid_t tid : current_tids) {
+            if (progress.finished_sampling.load()) break;
+
+            int st = 0;
+            bool already_stopped = false;
+            pid_t wr = waitpid(tid, &st, __WALL | WNOHANG);
+            if (wr == tid) {
+                if (WIFEXITED(st) || WIFSIGNALED(st)) {
+                    seized_tids.erase(tid);
+                    continue;
+                }
+                if (WIFSTOPPED(st)) {
+                    already_stopped = true;
+                }
+            } else if (wr < 0 && errno == ECHILD) {
+                seized_tids.erase(tid);
+                continue;
+            }
+
+            if (!already_stopped) {
+                if (ptrace(PTRACE_INTERRUPT, tid, 0, 0) != 0) {
+                    if (errno == ESRCH) seized_tids.erase(tid);
+                    continue;
+                }
+                int res = wait_tid_stopped(tid, st, 15000);
+                if (res < 0) {
+                    seized_tids.erase(tid);
+                    continue;
+                }
+                if (res == 0) {
+                    continue; // timed out waiting for interrupt
+                }
+            }
+
+            // Thread is now stopped via ptrace: unwind DWARF CFI stack using libdwfl
+            FrameCollectCtx fctx;
+            fctx.max_depth = settings.sample_depth;
+            dwfl_getthread_frames(resolver.raw_dwfl(), tid, dwfl_frame_cb, &fctx);
+
+            // Immediately resume thread so stop window is minimal
+            const int fwd_sig = signal_to_forward_on_resume(st);
+            if (ptrace(PTRACE_CONT, tid, 0, reinterpret_cast<void*>(static_cast<uintptr_t>(fwd_sig))) != 0) {
+                if (errno == ESRCH) seized_tids.erase(tid);
+            }
+
+            if (fctx.pcs.empty()) continue;
+
+            std::vector<StackFrame> frames;
+            frames.reserve(fctx.pcs.size());
+            for (size_t fi = 0; fi < fctx.pcs.size(); ++fi) {
+                StackFrame fr = resolver.resolve_address(fctx.pcs[fi]);
+                if (settings.stop_at_pc_outside_modules && fr.module_name.empty()) {
+                    if (fi == 0) frames.push_back(std::move(fr));
+                    break;
+                }
+                frames.push_back(std::move(fr));
+            }
+
+            if (!frames.empty()) {
+                const StackFrame& top = frames[0];
+                if (top.sym_start != 0 && !out_profile.has_memory_block(top.sym_start)) {
+                    std::vector<uint8_t> code_bytes;
+                    resolver.read_function_bytes(target_pid, top.sym_start, top.sym_size, code_bytes);
+                    out_profile.add_memory_block(top.sym_start, top.function_name, top.module_name, std::move(code_bytes));
+                }
+                out_profile.record_callstack(static_cast<uint32_t>(tid), frames);
+                progress.samples_taken++;
+            }
+        }
+
+        int64_t now = monotonic_ms();
+        if (now - last_refresh_ms >= 100) {
+            for (pid_t tid : list_process_threads(target_pid)) {
+                seize_tid(tid);
+            }
+            snapshot_thread_times(target_pid, time_tracks);
+            last_refresh_ms = now;
+        }
+        if (now - last_maps_ms >= 1000) {
+            resolver.refresh_modules(target_pid);
+            last_maps_ms = now;
+        }
+
+        if (!manual_duration) {
+            int left = static_cast<int>((end_ms - now + 999) / 1000);
+            progress.seconds_left_to_profile = std::max(0, left);
+            if (now >= end_ms) break;
+        }
+
+        if (!is_process_alive(target_pid) || seized_tids.empty()) {
+            emit(false, "Target process exited.");
+            target_exited = true;
+            break;
+        }
+
+        const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - sweep_begin).count();
+        if (elapsed_us < period_us) {
+            std::this_thread::sleep_for(std::chrono::microseconds(period_us - elapsed_us));
+        }
+    }
+
+    if (!target_exited && target_pid > 0) {
+        snapshot_thread_times(target_pid, time_tracks);
+    }
+
+    cleanup_all();
+
+    // Populate per-thread CPU and running times
+    for (auto& [tid, tsi] : out_profile.thread_samples) {
+        auto it = time_tracks.find(static_cast<pid_t>(tid));
+        if (it != time_tracks.end() && it->second.initialized) {
+            tsi.user_time_ms = std::max<int64_t>(0, it->second.end.user_ms - it->second.start.user_ms);
+            tsi.kernel_time_ms = std::max<int64_t>(0, it->second.end.kernel_ms - it->second.start.kernel_ms);
+            tsi.running_time_ms = std::max<int64_t>(0, it->second.last_ms - it->second.first_ms);
+        }
+    }
+
+    double secs = std::max(0.001, static_cast<double>(monotonic_ms() - sample_start_ms) / 1000.0);
+    uint64_t total = progress.samples_taken.load();
+    char summary[256];
+    std::snprintf(summary, sizeof(summary),
+                  "Done (ptrace + libdwfl): %llu samples collected in %.2fs (%.1f samples/s).",
+                  static_cast<unsigned long long>(total), secs,
+                  static_cast<double>(total) / secs);
+    emit(false, summary);
+
     progress.finished_sampling = true;
-    return false;
+    return total > 0;
 }
 
 std::unique_ptr<ISamplerBackend> create_sampler_backend(SamplingBackend kind) {
