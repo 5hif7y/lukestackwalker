@@ -1,0 +1,104 @@
+cmake_minimum_required(VERSION 3.20)
+project(lukestackwalker VERSION 2.0.0 LANGUAGES C CXX)
+
+set(CMAKE_C_STANDARD 99)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+option(LUKESW_BUILD_TESTS "Build unit and integration tests" ON)
+
+# Configure libnativegui submodule (lean desktop GUI + FreeType/HarfBuzz)
+set(NATIVEGUI_FREETYPE ON CACHE BOOL "" FORCE)
+set(NATIVEGUI_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(NATIVEGUI_BUILD_INPUT OFF CACHE BOOL "" FORCE)
+set(NATIVEGUI_BUILD_CLI OFF CACHE BOOL "" FORCE)
+set(NATIVEGUI_BUILD_TUI OFF CACHE BOOL "" FORCE)
+set(NATIVEGUI_RENDERER OFF CACHE BOOL "" FORCE)
+set(NATIVEGUI_GW_COMPAT OFF CACHE BOOL "" FORCE)
+add_subdirectory(third_party/libnativegui)
+
+find_package(Threads REQUIRED)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(ELFUTILS REQUIRED IMPORTED_TARGET libdw libelf libdebuginfod)
+pkg_check_modules(GRAPHVIZ REQUIRED IMPORTED_TARGET libgvc libcgraph)
+
+# Zydis disassembler (bundled MIT-licensed C amalgamation)
+add_library(zydis STATIC Zydis/Zydis.c)
+target_include_directories(zydis PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/Zydis)
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(zydis PRIVATE -w)
+endif()
+
+# Core portable library (UTF-8 data model, .lsp/.lsd I/O, Zydis wrapper, Graphviz layout, XDG config)
+add_library(lukesw_core STATIC
+    src/core/base64.cpp
+    src/core/profiler_settings.cpp
+    src/core/sample_data.cpp
+    src/core/disassembler.cpp
+    src/core/app_config.cpp
+    src/core/callgraph_layout.cpp
+)
+target_include_directories(lukesw_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(lukesw_core PUBLIC zydis PkgConfig::GRAPHVIZ)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(lukesw_core PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+# Linux profiling backend (perf_event_open + ptrace + libdwfl + libdebuginfod)
+if(UNIX AND NOT APPLE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/platform/linux/perf_sampler.cpp")
+    add_library(lukesw_linux STATIC
+        src/platform/linux/procfs.cpp
+        src/platform/linux/symbol_resolver.cpp
+        src/platform/linux/perf_sampler.cpp
+        src/platform/linux/ptrace_sampler.cpp
+    )
+    target_include_directories(lukesw_linux PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(lukesw_linux PUBLIC lukesw_core PkgConfig::ELFUTILS Threads::Threads)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(lukesw_linux PRIVATE -Wall -Wextra)
+    endif()
+
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/cli/main_cli.cpp")
+        add_executable(lukesw-profiler src/cli/main_cli.cpp)
+        target_link_libraries(lukesw-profiler PRIVATE lukesw_linux)
+        install(TARGETS lukesw-profiler RUNTIME DESTINATION bin)
+    endif()
+
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/main_gui.cpp")
+        add_executable(lukesw-gui
+            src/ui/main_gui.cpp
+            src/ui/syntax_lexer.cpp
+            src/ui/results_table.cpp
+            src/ui/code_panel.cpp
+            src/ui/callgraph_view.cpp
+            src/ui/dialogs.cpp
+        )
+        target_link_libraries(lukesw-gui PRIVATE lukesw_linux nativegui)
+        if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+            target_compile_options(lukesw-gui PRIVATE -Wall -Wextra)
+        endif()
+        install(TARGETS lukesw-gui RUNTIME DESTINATION bin)
+    endif()
+endif()
+
+if(LUKESW_BUILD_TESTS)
+    enable_testing()
+    add_executable(test_core_io tests/test_core_io.cpp)
+    target_link_libraries(test_core_io PRIVATE lukesw_core)
+    add_test(NAME test_core_io COMMAND test_core_io)
+
+    if(TARGET lukesw_linux AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_linux_samplers.cpp")
+        add_executable(test_sampler_target tests/test_sampler_target.cpp)
+        target_compile_options(test_sampler_target PRIVATE -g -O2 -fno-inline)
+        target_link_libraries(test_sampler_target PRIVATE Threads::Threads)
+
+        add_executable(test_linux_samplers tests/test_linux_samplers.cpp)
+        target_link_libraries(test_linux_samplers PRIVATE lukesw_linux)
+        target_compile_definitions(test_linux_samplers PRIVATE
+            TEST_TARGET_BIN="$<TARGET_FILE:test_sampler_target>"
+        )
+        add_test(NAME test_linux_samplers COMMAND test_linux_samplers)
+    endif()
+endif()

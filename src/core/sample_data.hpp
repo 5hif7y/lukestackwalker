@@ -1,0 +1,113 @@
+#pragma once
+#include <cstdint>
+#include <filesystem>
+#include <limits>
+#include <list>
+#include <map>
+#include <string>
+#include <vector>
+
+namespace lukesw {
+
+struct FunctionSample;
+struct Caller;
+
+struct Call {
+    Caller* target = nullptr;
+    int count = 0;
+};
+
+struct Caller {
+    FunctionSample* function_sample = nullptr;
+    std::list<Call> calls_from_here;
+    int sample_count = 0;
+    int line_number = -1;
+    int ordinal_for_saving = 0;
+};
+
+struct LineInfo {
+    int sample_count = 0;
+};
+
+struct FileLineInfo {
+    std::string file_name;
+    std::vector<LineInfo> line_samples;
+};
+
+struct FunctionSample {
+    std::string function_name;
+    std::string file_name;
+    std::string module_name;
+
+    int min_line = std::numeric_limits<int>::max();
+    int max_line = -1;
+    int sample_count = 0;
+    std::list<Caller> callgraph; // Front is top-of-stack self node
+    bool ignored_from_display = false;
+};
+
+struct ProcessMemoryBlock {
+    std::string symbol;
+    std::string module;
+    uint64_t start = 0;
+    std::vector<uint8_t> mem;
+};
+
+struct ThreadSampleInfo {
+    std::map<std::string, FunctionSample> function_samples;
+    std::map<std::string, FileLineInfo> line_samples;
+    std::vector<FunctionSample*> sorted_function_samples; // Descending by sample_count
+    std::map<uint64_t, int> top_of_stack_ip_samples;
+
+    int total_samples = 0;
+    int64_t kernel_time_ms = 0;
+    int64_t user_time_ms = 0;
+    int64_t running_time_ms = 0;
+    bool first_sample = true;
+    bool selected_for_display = false;
+
+    int64_t cpu_time_ms() const noexcept { return kernel_time_ms + user_time_ms; }
+    int ignored_samples() const noexcept;
+};
+
+struct StackFrame {
+    uint64_t pc = 0;
+    uint64_t sym_start = 0;
+    uint64_t sym_size = 0;
+    std::string function_name;
+    std::string file_name;
+    std::string module_name;
+    int line_number = 0;
+};
+
+class ProfileData {
+public:
+    static constexpr int LSD_FILEVERSION = 3;
+
+    bool dirty_unsaved = false;
+    bool samples_are_from_x86 = false;
+    std::map<uint32_t, ThreadSampleInfo> thread_samples;
+    std::map<uint64_t, ProcessMemoryBlock> target_process_memory;
+
+    // Aggregated display data across selected threads (or direct pointer when 1 selected)
+    ThreadSampleInfo summed_display;
+    ThreadSampleInfo* displayed = nullptr;
+
+    void clear();
+
+    // Record one captured callstack for tid (frames[0] = top-of-stack).
+    void record_callstack(uint32_t tid, const std::vector<StackFrame>& frames);
+
+    // Ensure code bytes are stored for a top-of-stack function (for Zydis disassembly).
+    bool has_memory_block(uint64_t func_start) const;
+    void add_memory_block(uint64_t func_start, std::string symbol, std::string module, std::vector<uint8_t> bytes);
+
+    void select_thread(uint32_t tid, bool selected);
+    void sort_all_threads();
+    void produce_display_data();
+
+    bool load_lsd(const std::filesystem::path& path);
+    bool save_lsd(const std::filesystem::path& path);
+};
+
+} // namespace lukesw
