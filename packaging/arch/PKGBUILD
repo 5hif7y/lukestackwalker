@@ -10,6 +10,7 @@ depends=(
   'elfutils'
   'graphviz'
   'libx11'
+  'libxext'
   'freetype2'
   'harfbuzz'
   'glibc'

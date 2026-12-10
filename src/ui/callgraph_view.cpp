@@ -97,6 +97,7 @@ void rebuild_callgraph_for_active(AppState& app) {
     app.callgraph = CallGraphLayout{};
     app.cg_sx = 0;
     app.cg_sy = 0;
+    app.cg_needs_center = true;
     if (!app.active_fs || !app.profile.displayed) return;
     build_callgraph_layout(app.active_fs, app.profile.displayed, app.settings, app.show_sample_counts, app.callgraph);
 }
@@ -112,15 +113,22 @@ void draw_callgraph_view(AppState& app, NuiUiRect r) {
         return;
     }
 
-    // Ctrl+wheel zooms call graph
     int cw = static_cast<int>(app.callgraph.width * app.cg_zoom);
     int ch = static_cast<int>(app.callgraph.height * app.cg_zoom);
+    if (app.cg_needs_center) {
+        int est_vp_w = std::max(0, r.w - 2 - (ch > (r.h - 2) ? (th->scrollbar_width + 4) : 0));
+        app.cg_sx = (cw > est_vp_w) ? (cw - est_vp_w) / 2 : 0;
+        app.cg_sy = 0;
+        app.cg_needs_center = false;
+    }
     NuiUiRect vp{};
     nui_ui_begin_scroll_2d(app.ui, "callgraph_2d", NuiUiRect{ r.x + 1, r.y + 1, std::max(0, r.w - 2), std::max(0, r.h - 2) },
                            cw, ch, &app.cg_sx, &app.cg_sy, &vp);
 
-    float ox = static_cast<float>(vp.x - app.cg_sx);
-    float oy = static_cast<float>(vp.y - app.cg_sy);
+    float pad_x = (cw < vp.w) ? static_cast<float>(vp.w - cw) * 0.5f : 0.0f;
+    float pad_y = (ch < vp.h) ? static_cast<float>(vp.h - ch) * 0.5f : 0.0f;
+    float ox = static_cast<float>(vp.x - app.cg_sx) + pad_x;
+    float oy = static_cast<float>(vp.y - app.cg_sy) + pad_y;
     render_callgraph_to_surface(app.win, app.small_font ? app.small_font : app.ui_font,
                                 app.callgraph, ox, oy, app.cg_zoom, app.config.dark_theme,
                                 th->border, app.config.dark_theme ? 0xFFFFFFFFu : 0xFF101010u);

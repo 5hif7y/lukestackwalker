@@ -749,7 +749,25 @@ int main(int argc, char* argv[]) {
     }
 
     nui_wsi_show_window(app.win, 1);
-    nui_wsi_set_timer(app.win, 1, 120); // periodic UI refresh for progress bar / caret blink
+    nui_wsi_set_timer(app.win, 1, 250); // periodic UI refresh only when progress modal or caret is active
+
+    auto process_event = [&](const NuiEvent& ev, bool& need_redraw) -> bool {
+        if (ev.type == NUI_EVT_TYPE_QUIT) {
+            if (lukesw::confirm_unsaved_profile(app)) {
+                app.quit_requested = 1;
+                return false;
+            }
+            need_redraw = true;
+            return true;
+        }
+        if (ev.type == NUI_EVT_TYPE_TIMER) {
+            if (app.modal_progress || nui_ui_text_focused(app.ui)) need_redraw = true;
+            return true;
+        }
+        nui_ui_handle_event(app.ui, &ev);
+        need_redraw = true;
+        return true;
+    };
 
     bool dirty = true;
     while (!app.quit_requested) {
@@ -758,10 +776,11 @@ int main(int argc, char* argv[]) {
             dirty = true;
         }
         if (dirty) {
+            int passes = 0;
             do {
                 nui_ui_begin(app.ui);
                 lukesw::draw_main_frame(app);
-            } while (nui_ui_end(app.ui));
+            } while (nui_ui_end(app.ui) && ++passes < 4);
             nui_wsi_present(app.win);
             dirty = false;
         }
@@ -772,13 +791,11 @@ int main(int argc, char* argv[]) {
             if (app.modal_progress || nui_ui_text_focused(app.ui)) dirty = true;
             continue;
         }
-        if (ev.type == NUI_EVT_TYPE_QUIT) {
-            if (lukesw::confirm_unsaved_profile(app)) break;
-            dirty = true;
-            continue;
+        if (!process_event(ev, dirty)) break;
+        // Drain and coalesce all queued events (mouse motion, scroll, resize) before painting one frame
+        while (nui_evt_poll(&ev)) {
+            if (!process_event(ev, dirty)) break;
         }
-        nui_ui_handle_event(app.ui, &ev);
-        dirty = true;
     }
 
     // Stop background sampler cleanly if running

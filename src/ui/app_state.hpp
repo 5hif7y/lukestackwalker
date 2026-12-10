@@ -94,6 +94,7 @@ struct AppState {
     CallGraphLayout callgraph;
     float cg_zoom = 1.0f;
     int cg_sx = 0, cg_sy = 0;
+    bool cg_needs_center = false;
 
     // Thread-safe log
     std::mutex log_mtx;
