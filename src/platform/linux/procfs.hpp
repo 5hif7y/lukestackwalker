@@ -1,0 +1,43 @@
+#pragma once
+#include "platform/sampler_backend.hpp"
+#include <cstdint>
+#include <string>
+#include <sys/types.h>
+#include <vector>
+
+namespace lukesw {
+
+struct ThreadTimes {
+    int64_t user_ms = 0;
+    int64_t kernel_ms = 0;
+};
+
+struct MemoryMapEntry {
+    uint64_t start = 0;
+    uint64_t end = 0;
+    uint64_t offset = 0;
+    bool executable = false;
+    std::string path;
+};
+
+std::vector<pid_t> list_process_threads(pid_t pid);
+bool read_thread_times(pid_t pid, pid_t tid, ThreadTimes& out);
+bool is_process_alive(pid_t pid);
+std::vector<MemoryMapEntry> read_process_maps(pid_t pid);
+bool read_remote_memory(pid_t pid, uint64_t addr, void* buf, size_t len, size_t* bytes_read = nullptr);
+int64_t monotonic_ms();
+
+// Launches executable with args, cwd, and merged env vars.
+// If stop_before_exec is true, child waits on a pipe until parent closes it (so perf_event_open can attach before exec).
+struct LaunchedChild {
+    pid_t pid = -1;
+    int go_pipe_write = -1; // close to release child to exec()
+};
+
+bool launch_target_process(const ProfilerSettings& settings,
+                           bool wait_for_parent_go,
+                           bool ptrace_traceme,
+                           LaunchedChild& out,
+                           std::string& err);
+
+} // namespace lukesw
