@@ -26,7 +26,7 @@ provides=('lukestackwalker')
 conflicts=('lukestackwalker')
 install=lukestackwalker.install
 source=(
-  "git+https://github.com/5hif7y/lukestackwalker.git#branch=port/archlinux"
+  "git+https://github.com/5hif7y/lukestackwalker.git"
   "git+https://github.com/5hif7y/libnativegui.git"
 )
 sha256sums=('SKIP' 'SKIP')
