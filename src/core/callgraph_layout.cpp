@@ -150,13 +150,18 @@ bool build_callgraph_layout(FunctionSample* fs,
     for (auto& c : fs->callgraph) {
         auto nit = node_map.find(&c);
         if (nit == node_map.end()) continue;
-        const boxf nbb = ND_bb(nit->second);
+        Agnode_t* agn = nit->second;
+        const pointf pos = ND_coord(agn);
+        double nw_pts = ND_lw(agn) + ND_rw(agn);
+        if (nw_pts <= 0.0) nw_pts = ND_width(agn) * 72.0;
+        double nh_pts = ND_ht(agn);
+        if (nh_pts <= 0.0) nh_pts = ND_height(agn) * 72.0;
         GraphNodeLayout nl;
         nl.caller = &c;
-        nl.x = to_x(nbb.LL.x);
-        nl.y = to_y(nbb.UR.y);
-        nl.w = static_cast<float>(nbb.UR.x - nbb.LL.x);
-        nl.h = static_cast<float>(nbb.UR.y - nbb.LL.y);
+        nl.w = static_cast<float>(nw_pts);
+        nl.h = static_cast<float>(nh_pts);
+        nl.x = to_x(pos.x - nw_pts * 0.5);
+        nl.y = to_y(pos.y + nh_pts * 0.5);
         nl.heat = std::clamp(static_cast<float>(c.sample_count) / static_cast<float>(denom_fs), 0.0f, 1.0f);
         nl.label_lines = label_map[&c];
         out.nodes.push_back(std::move(nl));

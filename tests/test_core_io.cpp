@@ -87,6 +87,11 @@ int main() {
     CHECK(gl.nodes.size() == 3, "3 nodes in call graph (hot_func, caller_a, main)");
     CHECK(gl.edges.size() == 2, "2 edges in call graph");
     CHECK(gl.width > 50.0f && gl.height > 50.0f, "Graphviz bounding box valid");
+    bool nodes_sized = true;
+    for (const auto& nd : gl.nodes) {
+        if (nd.w < 20.0f || nd.h < 10.0f) nodes_sized = false;
+    }
+    CHECK(nodes_sized, "Graphviz nodes have non-zero width and height");
 
     // 6. AppConfig roundtrip
     const auto cfg_path = std::filesystem::temp_directory_path() / "lukesw_test_cfg.ini";
