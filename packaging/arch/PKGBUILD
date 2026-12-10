@@ -1,0 +1,64 @@
+# Maintainer: 5hif7y
+pkgname=lukestackwalker-git
+pkgver=2.0.0.r0.g0000000
+pkgrel=1
+pkgdesc="Sampling C/C++ CPU profiler for Linux (perf_event_open + ptrace + libdwfl + Graphviz + libnativegui)"
+arch=('x86_64')
+url="https://github.com/5hif7y/lukestackwalker"
+license=('BSD-3-Clause' 'MIT')
+depends=(
+  'elfutils'
+  'graphviz'
+  'libx11'
+  'libxext'
+  'freetype2'
+  'harfbuzz'
+  'glibc'
+  'gcc-libs'
+)
+makedepends=(
+  'cmake'
+  'ninja'
+  'pkgconf'
+  'git'
+)
+provides=('lukestackwalker')
+conflicts=('lukestackwalker')
+install=lukestackwalker.install
+source=(
+  "git+https://github.com/5hif7y/lukestackwalker.git"
+  "git+https://github.com/5hif7y/libnativegui.git"
+)
+sha256sums=('SKIP' 'SKIP')
+
+pkgver() {
+  cd "${srcdir}/lukestackwalker"
+  printf "2.0.0.r%s.g%s" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+prepare() {
+  cd "${srcdir}/lukestackwalker"
+  git submodule init
+  git config submodule.third_party/libnativegui.url "${srcdir}/libnativegui"
+  git -c protocol.file.allow=always submodule update
+}
+
+build() {
+  cmake -S "${srcdir}/lukestackwalker" -B "${srcdir}/build" -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX=/usr \
+    -DLUKESW_BUILD_TESTS=ON
+  cmake --build "${srcdir}/build"
+}
+
+check() {
+  ctest --test-dir "${srcdir}/build" --output-on-failure
+}
+
+package() {
+  DESTDIR="${pkgdir}" cmake --install "${srcdir}/build"
+  install -Dm644 "${srcdir}/lukestackwalker/packaging/arch/lukestackwalker.desktop" \
+    "${pkgdir}/usr/share/applications/lukestackwalker.desktop"
+  install -Dm644 "${srcdir}/lukestackwalker/license.txt" \
+    "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Luke Stackwalker
+GenericName=Sampling CPU Profiler
+Comment=Linux sampling CPU profiler (perf_event_open, ptrace, libdwfl, Graphviz)
+Exec=lukesw-gui %f
+Terminal=false
+Categories=Development;Profiling;Debugger;
+MimeType=application/x-lukesw-profile;application/x-lukesw-project;
+Keywords=profiler;perf;cpu;dwarf;callgraph;sampling;

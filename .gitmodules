@@ -1,0 +1,3 @@
+[submodule "third_party/libnativegui"]
+	path = third_party/libnativegui
+	url = https://github.com/5hif7y/libnativegui.git

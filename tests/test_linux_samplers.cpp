@@ -1,0 +1,90 @@
+#include "core/callgraph_layout.hpp"
+#include "core/disassembler.hpp"
+#include "core/profiler_settings.hpp"
+#include "core/sample_data.hpp"
+#include "platform/sampler_backend.hpp"
+#include <cstdio>
+#include <string>
+
+static int checks = 0, failures = 0;
+#define CHECK(cond, msg) do { checks++; if (!(cond)) { failures++; std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, (msg)); } } while (0)
+
+static void run_backend_suite(lukesw::SamplingBackend kind, const char* tag, int freq_hz, uint64_t min_samples) {
+    lukesw::ProfilerSettings ps;
+    ps.attach_to_process = false;
+    ps.executable = TEST_TARGET_BIN;
+    ps.sampling_start_delay = 0;
+    ps.sampling_time = 1;
+    ps.sample_freq_hz = freq_hz;
+    ps.sample_depth = 0;
+    ps.use_debuginfod = false; // local target already has -g DWARF; keep test fast & offline
+    ps.backend = kind;
+
+    auto backend = lukesw::create_sampler_backend(kind);
+    lukesw::SamplingProgress prog;
+    lukesw::ProfileData profile;
+    auto log_cb = [tag](bool err, const std::string& msg) {
+        std::fprintf(err ? stderr : stdout, "[%s] %s\n", tag, msg.c_str());
+    };
+
+    bool ok = backend->run(ps, 0, prog, profile, log_cb);
+    CHECK(ok, (std::string(tag) + ": run succeeds on multi-threaded target without root").c_str());
+    CHECK(prog.samples_taken.load() >= min_samples, (std::string(tag) + ": collected expected minimum samples").c_str());
+    CHECK(profile.thread_samples.size() >= 2, (std::string(tag) + ": captured samples across >= 2 threads").c_str());
+
+    // Select all threads for unified inspection
+    for (auto& [tid, _] : profile.thread_samples) profile.select_thread(tid, true);
+    profile.produce_display_data();
+    CHECK(profile.displayed != nullptr, (std::string(tag) + ": displayed sample info populated").c_str());
+
+    lukesw::FunctionSample* alpha_fs = nullptr;
+    if (profile.displayed) {
+        for (auto* fs : profile.displayed->sorted_function_samples) {
+            if (fs->function_name.find("burn_alpha") != std::string::npos) {
+                alpha_fs = fs;
+                break;
+            }
+        }
+    }
+    CHECK(alpha_fs != nullptr, (std::string(tag) + ": burn_alpha resolved via libdwfl + __cxa_demangle").c_str());
+    if (alpha_fs) {
+        CHECK(alpha_fs->file_name.find("test_sampler_target.cpp") != std::string::npos,
+              (std::string(tag) + ": burn_alpha DWARF source filename resolved").c_str());
+        CHECK(alpha_fs->min_line > 0 && alpha_fs->max_line >= alpha_fs->min_line,
+              (std::string(tag) + ": burn_alpha DWARF line numbers resolved").c_str());
+
+        bool saw_beta_caller = false;
+        for (const auto& c : alpha_fs->callgraph) {
+            if (c.function_sample && c.function_sample->function_name.find("burn_beta") != std::string::npos) {
+                saw_beta_caller = true;
+            }
+        }
+        CHECK(saw_beta_caller, (std::string(tag) + ": DWARF CFI unwind found burn_beta calling burn_alpha").c_str());
+
+        lukesw::DisasmResult dis;
+        CHECK(lukesw::disassemble_function(profile, alpha_fs->function_name, alpha_fs->module_name, dis),
+              (std::string(tag) + ": Zydis disassembled burn_alpha from ELF bytes").c_str());
+        CHECK(!dis.lines.empty() && dis.max_samples > 0, (std::string(tag) + ": disassembly has IP hits").c_str());
+
+        lukesw::CallGraphLayout gl;
+        CHECK(lukesw::build_callgraph_layout(alpha_fs, profile.displayed, ps, false, gl),
+              (std::string(tag) + ": Graphviz built call graph for burn_alpha").c_str());
+        CHECK(gl.nodes.size() >= 2 && gl.edges.size() >= 1, (std::string(tag) + ": call graph has >= 2 nodes and >= 1 edge").c_str());
+        bool nodes_ok = true;
+        for (const auto& nd : gl.nodes) {
+            if (nd.w < 20.0f || nd.h < 10.0f) nodes_ok = false;
+        }
+        CHECK(nodes_ok, (std::string(tag) + ": Graphviz nodes have valid width/height").c_str());
+    }
+}
+
+int main() {
+    auto procs = lukesw::enumerate_processes();
+    CHECK(!procs.empty(), "enumerate_processes returns running processes");
+
+    run_backend_suite(lukesw::SamplingBackend::PerfEvent, "perf_event_open", 999, 50);
+    run_backend_suite(lukesw::SamplingBackend::Ptrace, "ptrace+libdwfl", 250, 30);
+
+    std::printf("%d checks, %d failures\n", checks, failures);
+    return failures ? 1 : 0;
+}
