@@ -614,6 +614,7 @@ void app_start_profiling(AppState& app, uint32_t attach_pid) {
     app.modal_progress = 1;
 
     ProfilerSettings settings_copy = app.settings;
+    apply_sampler_environment(settings_copy);
     app.sampler_thread = std::thread([&app, settings_copy, attach_pid]() {
         auto backend = create_sampler_backend(settings_copy.backend);
         bool ok = backend->run(settings_copy, attach_pid, app.progress, app.pending_profile,
