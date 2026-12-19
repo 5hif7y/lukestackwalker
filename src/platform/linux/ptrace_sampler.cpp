@@ -8,10 +8,10 @@
 #include <csignal>
 #include <cstdio>
 #include <cstring>
-#include <elfutils/libdwfl.h>
 #include <map>
 #include <set>
 #include <sys/ptrace.h>
+#include <sys/user.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
@@ -45,27 +45,18 @@ void snapshot_thread_times(pid_t pid, std::map<pid_t, ThreadTimeTrack>& tracks) 
     }
 }
 
-struct FrameCollectCtx {
-    std::vector<uint64_t> pcs;
-    int max_depth = 0;
-};
+// Bytes of stack copied from RSP up for each sample. Unlike perf, which caps the
+// copy at 8 KiB in the kernel, the copy costs only process_vm_readv while the
+// thread is stopped, so deeper engine stacks still unwind to their roots.
+constexpr size_t kStackCopyBytes = 32 * 1024;
 
-int dwfl_frame_cb(Dwfl_Frame* frame, void* arg) {
-    auto* ctx = static_cast<FrameCollectCtx*>(arg);
-    Dwarf_Addr pc = 0;
-    bool is_activation = false;
-    if (!dwfl_frame_pc(frame, &pc, &is_activation)) {
-        return DWARF_CB_ABORT;
-    }
-    if (pc == 0) return DWARF_CB_ABORT;
-    if (!is_activation && !ctx->pcs.empty() && pc > 0) {
-        pc -= 1;
-    }
-    ctx->pcs.push_back(static_cast<uint64_t>(pc));
-    if (ctx->max_depth > 0 && static_cast<int>(ctx->pcs.size()) >= ctx->max_depth) {
-        return DWARF_CB_ABORT;
-    }
-    return DWARF_CB_OK;
+// user_regs_struct -> System V AMD64 DWARF register numbers (0..15, 16 = RIP).
+void x86_64_dwarf_regs(const user_regs_struct& r, uint64_t out[17]) {
+    const uint64_t regs[17] = {
+        r.rax, r.rdx, r.rcx, r.rbx, r.rsi, r.rdi, r.rbp, r.rsp,
+        r.r8, r.r9, r.r10, r.r11, r.r12, r.r13, r.r14, r.r15, r.rip,
+    };
+    std::memcpy(out, regs, sizeof(regs));
 }
 
 // Wait with a short bounded spin/sleep for a ptrace-stopped TID to report status.
@@ -237,14 +228,6 @@ bool PtraceSampler::run(const ProfilerSettings& settings,
         return false;
     }
 
-    // Attach libdwfl Linux /proc unwinding backend (we handle ptrace stop/resume per TID)
-    if (dwfl_linux_proc_attach(resolver.raw_dwfl(), target_pid, /*assume_ptrace_stopped=*/true) != 0) {
-        emit(true, std::string("dwfl_linux_proc_attach failed: ") + (dwfl_errmsg(-1) ? dwfl_errmsg(-1) : "unknown"));
-        cleanup_all();
-        progress.finished_sampling = true;
-        return false;
-    }
-
     auto seize_tid = [&](pid_t tid) -> bool {
         if (seized_tids.count(tid)) return true;
         if (ptrace(PTRACE_SEIZE, tid, 0, 0) != 0) {
@@ -289,6 +272,7 @@ bool PtraceSampler::run(const ProfilerSettings& settings,
     int64_t last_maps_ms = sample_start_ms;
     bool currently_paused = false;
     bool target_exited = false;
+    std::vector<uint8_t> stack_copy(kStackCopyBytes);
 
     while (!progress.finished_sampling.load()) {
         bool want_pause = progress.sampling_paused.load();
@@ -306,7 +290,8 @@ bool PtraceSampler::run(const ProfilerSettings& settings,
 
         const auto sweep_begin = std::chrono::steady_clock::now();
 
-        // Sample every seized TID with PTRACE_INTERRUPT -> dwfl_getthread_frames -> PTRACE_CONT
+        // Sample every seized TID: PTRACE_INTERRUPT -> copy registers and stack -> PTRACE_CONT,
+        // then unwind the copy offline while the thread runs.
         std::vector<pid_t> current_tids(seized_tids.begin(), seized_tids.end());
         for (pid_t tid : current_tids) {
             if (progress.finished_sampling.load()) break;
@@ -343,12 +328,14 @@ bool PtraceSampler::run(const ProfilerSettings& settings,
                 }
             }
 
-            // Thread is now stopped via ptrace: unwind DWARF CFI stack using libdwfl
-            FrameCollectCtx fctx;
-            fctx.max_depth = settings.sample_depth;
-            dwfl_getthread_frames(resolver.raw_dwfl(), tid, dwfl_frame_cb, &fctx);
+            // Copy only what the unwinder reads, then resume the thread at once.
+            user_regs_struct regs{};
+            const bool have_regs = ptrace(PTRACE_GETREGS, tid, 0, &regs) == 0;
+            size_t stack_bytes = 0;
+            if (have_regs) {
+                read_remote_memory(target_pid, regs.rsp, stack_copy.data(), stack_copy.size(), &stack_bytes);
+            }
 
-            // Immediately resume thread so stop window is minimal
             const int fwd_sig = signal_to_forward_on_resume(st);
             if (ptrace(PTRACE_CONT, tid, 0, reinterpret_cast<void*>(static_cast<uintptr_t>(fwd_sig))) != 0) {
                 if (errno == ESRCH) seized_tids.erase(tid);
@@ -359,12 +346,17 @@ bool PtraceSampler::run(const ProfilerSettings& settings,
             stopped_us_total += stopped_us;
             stopped_us_max = std::max(stopped_us_max, stopped_us);
 
-            if (fctx.pcs.empty()) continue;
+            if (!have_regs) continue;
+            uint64_t dwarf_regs[17];
+            x86_64_dwarf_regs(regs, dwarf_regs);
+            const std::vector<uint64_t> pcs = resolver.unwind_x86_64_dwarf(
+                target_pid, tid, dwarf_regs, stack_copy.data(), stack_bytes, settings.sample_depth);
+            if (pcs.empty()) continue;
 
             std::vector<StackFrame> frames;
-            frames.reserve(fctx.pcs.size());
-            for (size_t fi = 0; fi < fctx.pcs.size(); ++fi) {
-                StackFrame fr = resolver.resolve_address(fctx.pcs[fi]);
+            frames.reserve(pcs.size());
+            for (size_t fi = 0; fi < pcs.size(); ++fi) {
+                StackFrame fr = resolver.resolve_address(pcs[fi]);
                 if (settings.stop_at_pc_outside_modules && fr.module_name.empty()) {
                     if (fi == 0) frames.push_back(std::move(fr));
                     break;

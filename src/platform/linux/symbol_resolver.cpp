@@ -340,11 +340,26 @@ std::vector<uint64_t> SymbolResolver::unwind_x86_64_snapshot(pid_t pid,
                                                              const uint8_t* stack_data,
                                                              size_t stack_size,
                                                              int max_depth) {
+    if (!perf_regs) return {};
+    uint64_t dwarf_regs[17];
+    uint64_t rip = 0, rsp = 0;
+    unpack_x86_64_perf_regs(perf_regs, regs_mask, dwarf_regs, rip, rsp);
+    return unwind_x86_64_dwarf(pid, tid, dwarf_regs, stack_data, stack_size, max_depth);
+}
+
+std::vector<uint64_t> SymbolResolver::unwind_x86_64_dwarf(pid_t pid,
+                                                          pid_t tid,
+                                                          const uint64_t dwarf_regs[17],
+                                                          const uint8_t* stack_data,
+                                                          size_t stack_size,
+                                                          int max_depth) {
     std::vector<uint64_t> pcs;
-    if (!dwfl_ || !perf_regs) return pcs;
+    if (!dwfl_ || !dwarf_regs) return pcs;
 
     snapshot_ctx_.tid = tid;
-    unpack_x86_64_perf_regs(perf_regs, regs_mask, snapshot_ctx_.dwarf_regs, snapshot_ctx_.rip, snapshot_ctx_.rsp);
+    std::memcpy(snapshot_ctx_.dwarf_regs, dwarf_regs, sizeof(snapshot_ctx_.dwarf_regs));
+    snapshot_ctx_.rip = dwarf_regs[16];
+    snapshot_ctx_.rsp = dwarf_regs[7];
     snapshot_ctx_.stack_data = stack_data;
     snapshot_ctx_.stack_size = stack_size;
 

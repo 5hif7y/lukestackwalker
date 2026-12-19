@@ -179,9 +179,24 @@ std::vector<MemoryMapEntry> read_process_maps(pid_t pid) {
 bool read_remote_memory(pid_t pid, uint64_t addr, void* buf, size_t len, size_t* bytes_read) {
     if (bytes_read) *bytes_read = 0;
     if (len == 0) return true;
+    // process_vm_readv never splits an iovec: one remote iovec that crosses into an
+    // unmapped page reads nothing. Splitting the remote range at page boundaries
+    // makes it return everything readable up to the first page that is not.
+    constexpr size_t kMaxRemoteIov = 64;
+    const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
     struct iovec local{ buf, len };
-    struct iovec remote{ reinterpret_cast<void*>(addr), len };
-    ssize_t n = process_vm_readv(pid, &local, 1, &remote, 1, 0);
+    struct iovec remote[kMaxRemoteIov];
+    size_t count = 0;
+    uint64_t at = addr;
+    size_t left = len;
+    while (left > 0 && count < kMaxRemoteIov) {
+        size_t chunk = std::min(left, page - static_cast<size_t>(at % page));
+        if (count == kMaxRemoteIov - 1) chunk = left; // the rest in the last one
+        remote[count++] = iovec{ reinterpret_cast<void*>(at), chunk };
+        at += chunk;
+        left -= chunk;
+    }
+    ssize_t n = process_vm_readv(pid, &local, 1, remote, count, 0);
     if (n > 0) {
         if (bytes_read) *bytes_read = static_cast<size_t>(n);
         return true;
