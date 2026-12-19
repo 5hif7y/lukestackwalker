@@ -82,6 +82,22 @@ int wait_tid_stopped(pid_t tid, int& out_status, int max_wait_us) {
     return 0;
 }
 
+// Blocks until a thread that PTRACE_INTERRUPT was sent to reports. The interrupt
+// always ends in a stop, or in the exit of a thread that was dying, so this cannot
+// wait forever. Returns: 1 = stopped (out_status valid), -1 = exited/gone.
+int wait_tid_interrupted(pid_t tid, int& out_status) {
+    for (;;) {
+        int st = 0;
+        pid_t r = waitpid(tid, &st, __WALL);
+        if (r == tid) {
+            out_status = st;
+            return WIFSTOPPED(st) ? 1 : -1;
+        }
+        if (r < 0 && errno == EINTR) continue;
+        return -1;
+    }
+}
+
 int signal_to_forward_on_resume(int wait_status) {
     if (!WIFSTOPPED(wait_status)) return 0;
     const int event = (wait_status >> 16) & 0xFFFF;
@@ -135,19 +151,39 @@ bool PtraceSampler::run(const ProfilerSettings& settings,
     }
 
     std::set<pid_t> seized_tids;
+    // Threads PTRACE_DETACH refused: they stay traced by us, so when they die only
+    // our waitpid(__WALL) reaps them, and until then their group leader cannot be.
+    std::vector<pid_t> undetached_tids;
 
     auto detach_all = [&]() {
         for (pid_t tid : seized_tids) {
             int st = 0;
             pid_t r = waitpid(tid, &st, __WALL | WNOHANG);
             if (r == 0) {
-                if (ptrace(PTRACE_INTERRUPT, tid, 0, 0) == 0) {
-                    wait_tid_stopped(tid, st, 5000);
+                // PTRACE_DETACH needs the thread stopped. A bounded wait here gave up
+                // before the scheduler ran the thread (stops took up to ~75 ms under
+                // load), and the detach then failed.
+                if (ptrace(PTRACE_INTERRUPT, tid, 0, 0) == 0 && wait_tid_interrupted(tid, st) < 0) {
+                    continue; // exited and reaped
                 }
+            } else if (r == tid && !WIFSTOPPED(st)) {
+                continue; // exited and reaped
             }
-            ptrace(PTRACE_DETACH, tid, 0, 0);
+            if (ptrace(PTRACE_DETACH, tid, 0, 0) != 0 && errno != ESRCH) {
+                undetached_tids.push_back(tid);
+            }
         }
         seized_tids.clear();
+    };
+
+    // Reaps what we still trace, then the leader; __WALL also waits for non-leader threads.
+    auto reap_target = [&]() {
+        int st = 0;
+        for (pid_t tid : undetached_tids) {
+            if (tid != target_pid) waitpid(tid, &st, __WALL);
+        }
+        undetached_tids.clear();
+        waitpid(target_pid, &st, __WALL);
     };
 
     auto cleanup_all = [&]() {
@@ -167,8 +203,7 @@ bool PtraceSampler::run(const ProfilerSettings& settings,
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
             }
             kill(target_pid, SIGKILL);
-            int st = 0;
-            waitpid(target_pid, &st, 0);
+            reap_target();
             target_pid = -1;
         } else {
             detach_all();
