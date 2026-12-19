@@ -54,7 +54,7 @@ struct ProcessMemoryBlock {
 };
 
 struct ThreadSampleInfo {
-    std::map<std::string, FunctionSample> function_samples;
+    std::map<std::string, FunctionSample> function_samples; // by function_key(module, name)
     std::map<std::string, FileLineInfo> line_samples;
     std::vector<FunctionSample*> sorted_function_samples; // Descending by sample_count
     std::map<uint64_t, int> top_of_stack_ip_samples;
@@ -73,6 +73,11 @@ struct ThreadSampleInfo {
     int ignored_samples() const noexcept;
 };
 
+// What tells two functions apart: two static functions or lambdas of the same
+// name in different modules are two functions.
+std::string function_key(const std::string& module_name, const std::string& function_name);
+inline std::string function_key(const FunctionSample& fs) { return function_key(fs.module_name, fs.function_name); }
+
 struct StackFrame {
     uint64_t pc = 0;
     uint64_t sym_start = 0;
@@ -85,7 +90,9 @@ struct StackFrame {
 
 class ProfileData {
 public:
-    static constexpr int LSD_FILEVERSION = 3;
+    // 4: a caller names its function by its place among the functions of
+    // its thread, since two functions may share a name. 1 to 3 still load.
+    static constexpr int LSD_FILEVERSION = 4;
 
     bool dirty_unsaved = false;
     bool samples_are_from_x86 = false;
