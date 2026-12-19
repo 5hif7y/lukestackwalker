@@ -40,6 +40,16 @@ public:
                                                  size_t stack_size,
                                                  int max_depth);
 
+    // Same offline unwind from registers already in System V AMD64 DWARF order
+    // (0..15 general purpose, 16 = RIP) and a copy of the stack from RSP up.
+    // Used by the ptrace backend, which resumes the thread before unwinding.
+    std::vector<uint64_t> unwind_x86_64_dwarf(pid_t pid,
+                                              pid_t tid,
+                                              const uint64_t dwarf_regs[17],
+                                              const uint8_t* stack_data,
+                                              size_t stack_size,
+                                              int max_depth);
+
     Dwfl* raw_dwfl() const noexcept { return dwfl_; }
     static std::string demangle(const char* name);
 
