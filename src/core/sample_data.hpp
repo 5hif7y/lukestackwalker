@@ -58,6 +58,9 @@ struct ThreadSampleInfo {
     std::map<std::string, FileLineInfo> line_samples;
     std::vector<FunctionSample*> sorted_function_samples; // Descending by sample_count
     std::map<uint64_t, int> top_of_stack_ip_samples;
+    // Whole call paths, outermost first and ';'-separated, and their samples:
+    // what --folded writes for flame graphs. Kept in memory only, not in .lsd.
+    std::map<std::string, int> folded_stacks;
 
     int total_samples = 0;
     int64_t kernel_time_ms = 0;
@@ -107,6 +110,9 @@ public:
     void produce_display_data();
 
     bool load_lsd(const std::filesystem::path& path);
+    // Writes folded_stacks of every thread, a line "tid <tid>;<path> <samples>" each,
+    // for flamegraph.pl, inferno or speedscope. Returns the lines written, -1 on error.
+    int save_folded(const std::filesystem::path& path) const;
     bool save_lsd(const std::filesystem::path& path);
 };
 

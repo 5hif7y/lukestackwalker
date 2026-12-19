@@ -102,6 +102,13 @@ void ProfileData::add_memory_block(uint64_t func_start, std::string symbol, std:
     blk.mem = std::move(bytes);
 }
 
+namespace {
+// ';' separates the frames of a folded path and a line ends it: a name keeps neither.
+void append_folded_name(std::string& out, const std::string& name) {
+    for (char ch : name) out += (ch == ';' || ch == '\n' || ch == '\r') ? '_' : ch;
+}
+} // namespace
+
 void ProfileData::record_callstack(uint32_t tid, const std::vector<StackFrame>& frames) {
     if (frames.empty()) return;
     ThreadSampleInfo& tsi = thread_samples[tid];
@@ -109,6 +116,7 @@ void ProfileData::record_callstack(uint32_t tid, const std::vector<StackFrame>& 
 
     FunctionSample* first_entry = nullptr;
     Caller* prev_caller = nullptr;
+    std::vector<const std::string*> path; // innermost first
 
     for (size_t idx = 0; idx < frames.size(); ++idx) {
         const StackFrame& fr = frames[idx];
@@ -146,6 +154,7 @@ void ProfileData::record_callstack(uint32_t tid, const std::vector<StackFrame>& 
         }
 
         FunctionSample& fs = it->second;
+        path.push_back(&fs.function_name);
         if (fs.file_name.empty() && !fr.file_name.empty()) fs.file_name = fr.file_name;
         if (fs.module_name.empty() && !fr.module_name.empty()) fs.module_name = fr.module_name;
         if (fr.line_number > 0) {
@@ -199,6 +208,28 @@ void ProfileData::record_callstack(uint32_t tid, const std::vector<StackFrame>& 
             fli.line_samples[static_cast<size_t>(fr.line_number)].sample_count++;
         }
     }
+
+    if (!path.empty()) {
+        std::string key;
+        for (auto it = path.rbegin(); it != path.rend(); ++it) {
+            if (!key.empty()) key += ';';
+            append_folded_name(key, **it);
+        }
+        tsi.folded_stacks[key]++;
+    }
+}
+
+int ProfileData::save_folded(const std::filesystem::path& path) const {
+    std::FILE* f = std::fopen(path.string().c_str(), "wb");
+    if (!f) return -1;
+    int lines = 0;
+    for (const auto& [tid, tsi] : thread_samples) {
+        for (const auto& [stack, count] : tsi.folded_stacks) {
+            std::fprintf(f, "tid %u;%s %d\n", tid, stack.c_str(), count);
+            ++lines;
+        }
+    }
+    return std::fclose(f) == 0 ? lines : -1;
 }
 
 void ProfileData::select_thread(uint32_t tid, bool selected) {

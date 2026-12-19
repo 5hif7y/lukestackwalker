@@ -5,6 +5,7 @@
 #include "core/profiler_settings.hpp"
 #include "core/sample_data.hpp"
 #include <cstdio>
+#include <fstream>
 #include <filesystem>
 
 static int checks = 0, failures = 0;
@@ -65,6 +66,20 @@ int main() {
     CHECK(!pd.displayed->sorted_function_samples.empty() &&
           pd.displayed->sorted_function_samples[0]->function_name == "hot_func",
           "hot_func ranked #1");
+
+    // Whole call paths, outermost first, per thread.
+    CHECK(pd.thread_samples[1001].folded_stacks.size() == 1 &&
+          pd.thread_samples[1001].folded_stacks["main;caller_a;hot_func"] == 2, "folded path of tid 1001 counts 2 samples");
+    const auto folded_path = std::filesystem::temp_directory_path() / "lukesw_test.folded";
+    CHECK(pd.save_folded(folded_path) == 2, "2 folded lines, one per thread");
+    {
+        std::ifstream in(folded_path);
+        std::string first, second;
+        std::getline(in, first);
+        std::getline(in, second);
+        CHECK(first == "tid 1001;main;caller_a;hot_func 2" && second == "tid 1002;main;caller_a;hot_func 1", "folded lines");
+    }
+    std::filesystem::remove(folded_path);
 
     const auto lsd_path = std::filesystem::temp_directory_path() / "lukesw_test_profile.lsd";
     CHECK(pd.save_lsd(lsd_path), "save .lsd v3");
