@@ -7,6 +7,7 @@
 #include <cerrno>
 #include <chrono>
 #include <csignal>
+#include <cstdio>
 #include <cstring>
 #include <linux/perf_event.h>
 #include <map>
@@ -514,14 +515,32 @@ bool PerfEventSampler::run(const ProfilerSettings& settings,
     double elapsed_s = std::max(0.001, static_cast<double>(monotonic_ms() - sample_start_ms) / 1000.0);
     char summary[256];
     std::snprintf(summary, sizeof(summary),
-                  "Done (perf_event_open): %d samples collected in %.2fs (%.1f samples/s, %llu lost).",
+                  "Done (perf_event_open): %d samples collected in %.2fs (%.1f samples/s, %llu lost, %.1f%%).",
                   progress.samples_taken.load(), elapsed_s,
                   static_cast<double>(progress.samples_taken.load()) / elapsed_s,
-                  static_cast<unsigned long long>(progress.lost_samples.load()));
+                  static_cast<unsigned long long>(progress.lost_samples.load()), lost_samples_pct(progress));
     emit(false, summary);
+    if (lost_samples_pct(progress) > kLostSamplesWarnPct) {
+        emit(true, "The kernel dropped " + lost_samples_text(progress) +
+                       ": lower the frequency or --stack-bytes, or raise perf_event_mlock_kb.");
+    }
     progress.finished_sampling = true;
     out_profile.dirty_unsaved = true;
     return progress.samples_taken.load() > 0;
+}
+
+double lost_samples_pct(const SamplingProgress& progress) {
+    const double lost = static_cast<double>(progress.lost_samples.load());
+    const double all = lost + static_cast<double>(progress.samples_taken.load());
+    return all > 0 ? 100.0 * lost / all : 0.0;
+}
+
+std::string lost_samples_text(const SamplingProgress& progress) {
+    const uint64_t lost = progress.lost_samples.load();
+    if (lost == 0) return "";
+    char text[64];
+    std::snprintf(text, sizeof(text), "%llu lost (%.1f%% of all)", static_cast<unsigned long long>(lost), lost_samples_pct(progress));
+    return text;
 }
 
 } // namespace lukesw

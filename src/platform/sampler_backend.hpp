@@ -42,6 +42,12 @@ struct SamplingProgress {
     }
 };
 
+// The samples the kernel dropped, as a person reads them: "" when none,
+// else "N lost (x.x% of all)". Above 2% the profile under-counts what ran.
+std::string lost_samples_text(const SamplingProgress& progress);
+constexpr double kLostSamplesWarnPct = 2.0;
+double lost_samples_pct(const SamplingProgress& progress);
+
 using LogCallback = std::function<void(bool is_error, const std::string& msg)>;
 
 class ISamplerBackend {

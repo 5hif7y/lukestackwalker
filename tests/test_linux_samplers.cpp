@@ -88,6 +88,14 @@ int main() {
     auto procs = lukesw::enumerate_processes();
     CHECK(!procs.empty(), "enumerate_processes returns running processes");
 
+    {
+        lukesw::SamplingProgress none, some;
+        some.samples_taken = 970;
+        some.lost_samples = 30;
+        CHECK(lukesw::lost_samples_text(none).empty() && lukesw::lost_samples_pct(none) == 0.0, "no loss, no text");
+        CHECK(lukesw::lost_samples_text(some) == "30 lost (3.0% of all)" && lukesw::lost_samples_pct(some) > lukesw::kLostSamplesWarnPct,
+              "30 of 1000 lost is 3% and warns");
+    }
     run_backend_suite(lukesw::SamplingBackend::PerfEvent, "perf_event_open", 999, 50);
     // High rate: each sample carries an 8 KiB stack copy, so this is what fills the ring.
     run_backend_suite(lukesw::SamplingBackend::PerfEvent, "perf_event_open@4kHz", 4000, 200);
