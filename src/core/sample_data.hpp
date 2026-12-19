@@ -41,7 +41,8 @@ struct FunctionSample {
 
     int min_line = std::numeric_limits<int>::max();
     int max_line = -1;
-    int sample_count = 0;
+    int sample_count = 0;    // samples it was the top of the stack in: its own time
+    int inclusive_count = 0; // samples it was anywhere in the stack, once each: with what it calls
     std::list<Caller> callgraph; // Front is top-of-stack self node
     bool ignored_from_display = false;
 };
@@ -91,8 +92,9 @@ struct StackFrame {
 class ProfileData {
 public:
     // 4: a caller names its function by its place among the functions of
-    // its thread, since two functions may share a name. 1 to 3 still load.
-    static constexpr int LSD_FILEVERSION = 4;
+    // its thread, since two functions may share a name. 5: a function keeps
+    // its inclusive count. 1 to 4 still load.
+    static constexpr int LSD_FILEVERSION = 5;
 
     bool dirty_unsaved = false;
     bool samples_are_from_x86 = false;
