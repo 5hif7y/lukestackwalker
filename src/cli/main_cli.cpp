@@ -1,11 +1,29 @@
 #include "core/profiler_settings.hpp"
 #include "core/sample_data.hpp"
 #include "platform/sampler_backend.hpp"
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <string>
+
+namespace {
+
+const char* const kUsage =
+    "Usage: lukesw-profiler [-in project.lsp] -out profile.lsd [-pid PID | --exe PATH [--args \"...\"]]\n"
+    "                       [--time SECONDS] [--freq HZ] [--backend perf|ptrace] [--folded stacks.folded]\n"
+    "Ctrl+C stops sampling and saves what was sampled; a second Ctrl+C quits at once.\n";
+
+// What SIGINT stops: the sampling loops of the backends end when it is set.
+// An atomic<bool> store is lock-free, so the handler may make it.
+std::atomic<bool>* g_finish = nullptr;
+
+void on_interrupt(int) {
+    if (g_finish) g_finish->store(true);
+}
+
+} // namespace
 
 int main(int argc, char* argv[]) {
     std::string in_lsp;
@@ -16,30 +34,47 @@ int main(int argc, char* argv[]) {
     int duration_s = -1;
     int freq_hz = -1;
     std::string backend_override;
+    std::string out_folded;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
-        if ((a == "-in" || a == "--in") && i + 1 < argc) {
-            in_lsp = argv[++i];
-        } else if ((a == "-out" || a == "--out") && i + 1 < argc) {
-            out_lsd = argv[++i];
-        } else if ((a == "-pid" || a == "--pid") && i + 1 < argc) {
-            pid = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
-        } else if (a == "--exe" && i + 1 < argc) {
-            exe_override = argv[++i];
-        } else if (a == "--args" && i + 1 < argc) {
-            args_override = argv[++i];
-        } else if (a == "--time" && i + 1 < argc) {
-            duration_s = std::atoi(argv[++i]);
-        } else if (a == "--freq" && i + 1 < argc) {
-            freq_hz = std::atoi(argv[++i]);
-        } else if (a == "--backend" && i + 1 < argc) {
-            backend_override = argv[++i];
-        } else if (a == "-h" || a == "--help") {
-            std::printf("Usage: lukesw-profiler [-in project.lsp] -out profile.lsd [-pid PID | --exe PATH [--args \"...\"]]\n"
-                        "                       [--time SECONDS] [--freq HZ] [--backend perf|ptrace]\n");
-            return 0;
+        static const char* const kTakesValue[] = {"-in", "--in", "-out", "--out", "-pid", "--pid", "--exe", "--args",
+                                                  "--time", "--freq", "--backend", "--folded"};
+        bool takes_value = false;
+        for (const char* name : kTakesValue) takes_value = takes_value || a == name;
+        if (takes_value && i + 1 >= argc) {
+            std::fprintf(stderr, "Error: %s needs a value.\n%s", a.c_str(), kUsage);
+            return 1;
         }
+        if (a == "-in" || a == "--in") {
+            in_lsp = argv[++i];
+        } else if ((a == "-out" || a == "--out")) {
+            out_lsd = argv[++i];
+        } else if ((a == "-pid" || a == "--pid")) {
+            pid = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (a == "--exe") {
+            exe_override = argv[++i];
+        } else if (a == "--args") {
+            args_override = argv[++i];
+        } else if (a == "--time") {
+            duration_s = std::atoi(argv[++i]);
+        } else if (a == "--freq") {
+            freq_hz = std::atoi(argv[++i]);
+        } else if (a == "--backend") {
+            backend_override = argv[++i];
+        } else if (a == "--folded") {
+            out_folded = argv[++i];
+        } else if (a == "-h" || a == "--help") {
+            std::printf("%s", kUsage);
+            return 0;
+        } else {
+            std::fprintf(stderr, "Error: unknown argument '%s'.\n%s", a.c_str(), kUsage);
+            return 1;
+        }
+    }
+    if (!backend_override.empty() && backend_override != "perf" && backend_override != "ptrace") {
+        std::fprintf(stderr, "Error: --backend is perf or ptrace, not '%s'.\n", backend_override.c_str());
+        return 1;
     }
 
     if (out_lsd.empty()) {
@@ -86,13 +121,29 @@ int main(int argc, char* argv[]) {
         std::fflush(err ? stderr : stdout);
     };
 
-    if (!sampler->run(ps, pid, prog, data, log_cb)) {
+    g_finish = &prog.finished_sampling;
+    struct sigaction interrupt = {};
+    interrupt.sa_handler = on_interrupt;
+    interrupt.sa_flags = SA_RESETHAND; // the second Ctrl+C takes the default action
+    sigaction(SIGINT, &interrupt, nullptr);
+    const bool ran = sampler->run(ps, pid, prog, data, log_cb);
+    signal(SIGINT, SIG_DFL);
+    g_finish = nullptr;
+    if (!ran) {
         std::fprintf(stderr, "Profiling failed.\n");
         return 2;
     }
     if (!data.save_lsd(out_lsd)) {
         std::fprintf(stderr, "Error: failed to save '%s'.\n", out_lsd.c_str());
         return 3;
+    }
+    if (!out_folded.empty()) {
+        const int lines = data.save_folded(out_folded);
+        if (lines < 0) {
+            std::fprintf(stderr, "Error: failed to save '%s'.\n", out_folded.c_str());
+            return 3;
+        }
+        std::printf("%d call paths written to %s\n", lines, out_folded.c_str());
     }
     return 0;
 }
