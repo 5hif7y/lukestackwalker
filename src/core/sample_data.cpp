@@ -164,6 +164,7 @@ void ProfileData::record_callstack(uint32_t tid, const std::vector<StackFrame>& 
             Caller self_caller;
             self_caller.function_sample = &it->second;
             it->second.callgraph.push_back(std::move(self_caller));
+            tsi.caller_index.emplace(CallerKey{&it->second, &it->second, -1}, &it->second.callgraph.front());
         }
 
         FunctionSample& fs = it->second;
@@ -184,13 +185,7 @@ void ProfileData::record_callstack(uint32_t tid, const std::vector<StackFrame>& 
             first_entry = &fs;
             prev_caller = &fs.callgraph.front();
         } else if (first_entry) {
-            Caller* pc = nullptr;
-            for (auto& c : first_entry->callgraph) {
-                if (c.function_sample == &fs && c.line_number == fr.line_number) {
-                    pc = &c;
-                    break;
-                }
-            }
+            Caller*& pc = tsi.caller_index[CallerKey{first_entry, &fs, fr.line_number}];
             if (!pc) {
                 Caller c;
                 c.function_sample = &fs;
@@ -200,13 +195,7 @@ void ProfileData::record_callstack(uint32_t tid, const std::vector<StackFrame>& 
             }
             pc->sample_count++;
 
-            Call* edge = nullptr;
-            for (auto& e : pc->calls_from_here) {
-                if (e.target == prev_caller) {
-                    edge = &e;
-                    break;
-                }
-            }
+            Call*& edge = tsi.call_index[CallKey{pc, prev_caller}];
             if (!edge) {
                 pc->calls_from_here.push_back(Call{ prev_caller, 0 });
                 edge = &pc->calls_from_here.back();

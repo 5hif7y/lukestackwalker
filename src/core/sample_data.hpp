@@ -5,6 +5,7 @@
 #include <list>
 #include <map>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace lukesw {
@@ -54,6 +55,34 @@ struct ProcessMemoryBlock {
     std::vector<uint8_t> mem;
 };
 
+// Where record_callstack finds a node of a callgraph and an edge between two
+// nodes without walking lists that grow with every call site seen.
+struct CallerKey {
+    const FunctionSample* top;      // whose callgraph
+    const FunctionSample* function; // the node's function
+    int line;
+    bool operator==(const CallerKey&) const = default;
+};
+struct CallKey {
+    const Caller* from;
+    const Caller* to;
+    bool operator==(const CallKey&) const = default;
+};
+struct CallerKeyHash {
+    size_t operator()(const CallerKey& k) const noexcept {
+        size_t h = std::hash<const void*>{}(k.top);
+        h ^= std::hash<const void*>{}(k.function) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+        h ^= std::hash<int>{}(k.line) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+        return h;
+    }
+};
+struct CallKeyHash {
+    size_t operator()(const CallKey& k) const noexcept {
+        size_t h = std::hash<const void*>{}(k.from);
+        return h ^ (std::hash<const void*>{}(k.to) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2));
+    }
+};
+
 struct ThreadSampleInfo {
     std::map<std::string, FunctionSample> function_samples; // by function_key(module, name)
     std::map<std::string, FileLineInfo> line_samples;
@@ -62,6 +91,10 @@ struct ThreadSampleInfo {
     // Whole call paths, outermost first and ';'-separated, and their samples:
     // what --folded writes for flame graphs. Kept in memory only, not in .lsd.
     std::map<std::string, int> folded_stacks;
+    // Built by record_callstack as it records; a profile loaded from .lsd is
+    // displayed, never recorded into, and leaves them empty.
+    std::unordered_map<CallerKey, Caller*, CallerKeyHash> caller_index;
+    std::unordered_map<CallKey, Call*, CallKeyHash> call_index;
 
     int total_samples = 0;
     int64_t kernel_time_ms = 0;
