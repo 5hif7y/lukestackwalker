@@ -77,6 +77,7 @@ int main(int argc, char* argv[]) {
     if (ps.sampling_start_delay == lukesw::ProfilerSettings::SAMPLINGTIME_MANUALCONTROL) ps.sampling_start_delay = 0;
     if (ps.sampling_time == lukesw::ProfilerSettings::SAMPLINGTIME_MANUALCONTROL) ps.sampling_time = 5;
 
+    lukesw::apply_sampler_environment(ps);
     auto sampler = lukesw::create_sampler_backend(ps.backend);
     lukesw::SamplingProgress prog;
     lukesw::ProfileData data;

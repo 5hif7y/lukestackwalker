@@ -61,6 +61,11 @@ public:
 // Enumerates currently running Linux processes via /proc.
 std::vector<ProcessEntry> enumerate_processes();
 
+// Sets the environment the libraries of the backends read (debuginfod) from
+// settings. setenv is not thread-safe: call it on the thread that starts
+// sampling, before it starts the sampling thread.
+void apply_sampler_environment(const ProfilerSettings& settings);
+
 // Factory creating the backend selected by settings.backend.
 std::unique_ptr<ISamplerBackend> create_sampler_backend(SamplingBackend kind);
 

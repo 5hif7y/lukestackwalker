@@ -165,6 +165,18 @@ std::string SymbolResolver::demangle(const char* name) {
     return std::string(name);
 }
 
+void apply_sampler_environment(const ProfilerSettings& settings) {
+    // libdwfl's debuginfod client reads these when it first looks a module up.
+    if (settings.use_debuginfod && !settings.debuginfod_urls.empty()) {
+        setenv("DEBUGINFOD_URLS", settings.debuginfod_urls.c_str(), 1);
+    } else if (!settings.use_debuginfod) {
+        unsetenv("DEBUGINFOD_URLS");
+    }
+    if (!settings.debuginfod_cache_path.empty()) {
+        setenv("DEBUGINFOD_CACHE_PATH", settings.debuginfod_cache_path.c_str(), 1);
+    }
+}
+
 bool SymbolResolver::init_for_process(pid_t pid,
                                       const ProfilerSettings& settings,
                                       SamplingProgress& progress,
@@ -176,16 +188,6 @@ bool SymbolResolver::init_for_process(pid_t pid,
     snapshot_attached_ = false;
     addr_cache_.clear();
     stop_outside_modules_ = settings.stop_at_pc_outside_modules;
-
-    // Configure debuginfod environment according to project settings
-    if (settings.use_debuginfod && !settings.debuginfod_urls.empty()) {
-        setenv("DEBUGINFOD_URLS", settings.debuginfod_urls.c_str(), 1);
-    } else if (!settings.use_debuginfod) {
-        unsetenv("DEBUGINFOD_URLS");
-    }
-    if (!settings.debuginfod_cache_path.empty()) {
-        setenv("DEBUGINFOD_CACHE_PATH", settings.debuginfod_cache_path.c_str(), 1);
-    }
 
     // Build colon-separated debuginfo search path for libdwfl
     debuginfo_path_storage_ = "+:.debug:/usr/lib/debug";
