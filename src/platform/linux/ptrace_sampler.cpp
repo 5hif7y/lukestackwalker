@@ -282,6 +282,10 @@ bool PtraceSampler::run(const ProfilerSettings& settings,
     progress.seconds_left_to_profile = settings.sampling_time;
 
     int64_t last_refresh_ms = sample_start_ms;
+    // How long each sampled thread stays stopped: from the interrupt to PTRACE_CONT.
+    uint64_t stops = 0;
+    double stopped_us_total = 0.0;
+    double stopped_us_max = 0.0;
     int64_t last_maps_ms = sample_start_ms;
     bool currently_paused = false;
     bool target_exited = false;
@@ -323,6 +327,7 @@ bool PtraceSampler::run(const ProfilerSettings& settings,
                 continue;
             }
 
+            const auto stop_begin = std::chrono::steady_clock::now();
             if (!already_stopped) {
                 if (ptrace(PTRACE_INTERRUPT, tid, 0, 0) != 0) {
                     if (errno == ESRCH) seized_tids.erase(tid);
@@ -348,6 +353,11 @@ bool PtraceSampler::run(const ProfilerSettings& settings,
             if (ptrace(PTRACE_CONT, tid, 0, reinterpret_cast<void*>(static_cast<uintptr_t>(fwd_sig))) != 0) {
                 if (errno == ESRCH) seized_tids.erase(tid);
             }
+            const double stopped_us = std::chrono::duration<double, std::micro>(
+                std::chrono::steady_clock::now() - stop_begin).count();
+            stops++;
+            stopped_us_total += stopped_us;
+            stopped_us_max = std::max(stopped_us_max, stopped_us);
 
             if (fctx.pcs.empty()) continue;
 
@@ -424,11 +434,13 @@ bool PtraceSampler::run(const ProfilerSettings& settings,
 
     double secs = std::max(0.001, static_cast<double>(monotonic_ms() - sample_start_ms) / 1000.0);
     uint64_t total = progress.samples_taken.load();
-    char summary[256];
+    char summary[320];
     std::snprintf(summary, sizeof(summary),
-                  "Done (ptrace + libdwfl): %llu samples collected in %.2fs (%.1f samples/s).",
+                  "Done (ptrace + libdwfl): %llu samples collected in %.2fs (%.1f samples/s); "
+                  "threads stopped %.1f us per sample on average, %.1f us at most.",
                   static_cast<unsigned long long>(total), secs,
-                  static_cast<double>(total) / secs);
+                  static_cast<double>(total) / secs,
+                  stops ? stopped_us_total / static_cast<double>(stops) : 0.0, stopped_us_max);
     emit(false, summary);
 
     progress.finished_sampling = true;
