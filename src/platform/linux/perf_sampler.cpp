@@ -301,6 +301,10 @@ bool PerfEventSampler::run(const ProfilerSettings& settings,
 
     int64_t last_stat_poll = sample_start_ms;
     bool target_exited = false;
+    // Threads a sampled thread created (PERF_RECORD_FORK, attr.task): attached
+    // after the drain, which walks the rings, instead of at the next scan of
+    // /proc, so a thread that lives a few ms is sampled too.
+    std::vector<pid_t> forked_tids;
 
     auto drain_one = [&](RingBuf& rb) {
         auto* meta = static_cast<perf_event_mmap_page*>(rb.base);
@@ -321,7 +325,15 @@ bool PerfEventSampler::run(const ProfilerSettings& settings,
             const uint8_t* p = rec_buf.data() + sizeof(hdr);
             const uint8_t* end = rec_buf.data() + hdr.size;
 
-            if (hdr.type == PERF_RECORD_LOST) {
+            if (hdr.type == PERF_RECORD_FORK) {
+                // pid, ppid, tid, ptid: a new thread of the target, or a child process
+                if (p + 16 <= end) {
+                    uint32_t fpid = 0, ftid = 0;
+                    std::memcpy(&fpid, p, 4);
+                    std::memcpy(&ftid, p + 8, 4);
+                    if (static_cast<pid_t>(fpid) == target_pid) forked_tids.push_back(static_cast<pid_t>(ftid));
+                }
+            } else if (hdr.type == PERF_RECORD_LOST) {
                 if (p + 16 <= end) {
                     uint64_t lost = 0;
                     std::memcpy(&lost, p + 8, 8);
@@ -417,7 +429,9 @@ bool PerfEventSampler::run(const ProfilerSettings& settings,
     };
 
     auto drain_all = [&]() {
-        for (auto& rb : rings) drain_one(*rb);
+        for (size_t i = 0; i < rings.size(); ++i) drain_one(*rings[i]);
+        for (pid_t tid : forked_tids) attach_tid(tid, !currently_paused);
+        forked_tids.clear();
     };
 
     while (!progress.finished_sampling.load()) {
@@ -469,6 +483,7 @@ bool PerfEventSampler::run(const ProfilerSettings& settings,
     }
 
     set_events_enabled(false);
+    currently_paused = true; // a thread forked at the end is attached disabled
     drain_all();
     if (!target_exited && target_pid > 0) snapshot_thread_times(target_pid, time_tracks);
 
