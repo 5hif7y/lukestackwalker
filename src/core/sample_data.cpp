@@ -13,7 +13,7 @@ void sort_thread(ThreadSampleInfo& tsi) {
     tsi.sorted_function_samples.clear();
     tsi.sorted_function_samples.reserve(tsi.function_samples.size());
     for (auto& [_, fs] : tsi.function_samples) {
-        if (fs.sample_count > 0) tsi.sorted_function_samples.push_back(&fs);
+        if (fs.sample_count > 0 || fs.inclusive_count > 0) tsi.sorted_function_samples.push_back(&fs);
     }
     std::sort(tsi.sorted_function_samples.begin(), tsi.sorted_function_samples.end(),
               [](const FunctionSample* a, const FunctionSample* b) {
@@ -127,6 +127,7 @@ void ProfileData::record_callstack(uint32_t tid, const std::vector<StackFrame>& 
     FunctionSample* first_entry = nullptr;
     Caller* prev_caller = nullptr;
     std::vector<const std::string*> path; // innermost first
+    std::vector<FunctionSample*> in_stack;  // each function of the sample once, for inclusive_count
 
     for (size_t idx = 0; idx < frames.size(); ++idx) {
         const StackFrame& fr = frames[idx];
@@ -167,6 +168,10 @@ void ProfileData::record_callstack(uint32_t tid, const std::vector<StackFrame>& 
 
         FunctionSample& fs = it->second;
         path.push_back(&fs.function_name);
+        if (std::find(in_stack.begin(), in_stack.end(), &fs) == in_stack.end()) {
+            in_stack.push_back(&fs);
+            fs.inclusive_count++;
+        }
         if (fs.file_name.empty() && !fr.file_name.empty()) fs.file_name = fr.file_name;
         if (fr.line_number > 0) {
             if (fr.line_number < fs.min_line) fs.min_line = fr.line_number;
@@ -288,6 +293,7 @@ void ProfileData::produce_display_data() {
             if (dst.file_name.empty()) dst.file_name = fs.file_name;
             if (dst.module_name.empty()) dst.module_name = fs.module_name;
             dst.sample_count += fs.sample_count;
+            dst.inclusive_count += fs.inclusive_count;
             if (fs.max_line > dst.max_line) dst.max_line = fs.max_line;
             if (fs.min_line < dst.min_line) dst.min_line = fs.min_line;
         }
@@ -379,6 +385,7 @@ bool ProfileData::save_lsd(const std::filesystem::path& path) {
             out << fs.sample_count << "\n";
             out << fs.max_line << "\n";
             out << fs.min_line << "\n";
+            out << fs.inclusive_count << "\n";
         }
         std::map<const FunctionSample*, int> place;
         for (const auto& [_, fs] : tsi.function_samples) place.emplace(&fs, static_cast<int>(place.size()));
@@ -486,6 +493,7 @@ bool ProfileData::load_lsd(const std::filesystem::path& path) {
             fs.file_name = srcfile;
             fs.module_name = mod;
             if (!(in >> fs.sample_count >> fs.max_line >> fs.min_line)) return false;
+            if (file_ver > 4 && !(in >> fs.inclusive_count)) return false;
             skip_rest_of_line(in);
         }
 

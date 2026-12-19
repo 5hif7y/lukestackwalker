@@ -44,9 +44,10 @@ void app_rebuild_table_rows(AppState& app) {
         switch (app.sort_col) {
             case 0: lt = app.settings.do_abbreviations(a->function_name) < app.settings.do_abbreviations(b->function_name); break;
             case 1: lt = a->sample_count < b->sample_count; break;
-            case 2: lt = a->file_name < b->file_name; break;
-            case 3: lt = a->min_line < b->min_line; break;
-            case 4: lt = a->module_name < b->module_name; break;
+            case 2: lt = a->inclusive_count < b->inclusive_count; break;
+            case 3: lt = a->file_name < b->file_name; break;
+            case 4: lt = a->min_line < b->min_line; break;
+            case 5: lt = a->module_name < b->module_name; break;
             default: lt = a->sample_count < b->sample_count; break;
         }
         return app.sort_asc ? lt : !lt;
@@ -68,9 +69,10 @@ void app_rebuild_table_rows(AppState& app) {
 }
 
 void draw_results_table(AppState& app, NuiUiRect r) {
-    static NuiUiColumn cols[5] = {
+    static NuiUiColumn cols[6] = {
         { "Function", 240, NUI_UI_ALIGN_LEFT },
         { "Samples",   92, NUI_UI_ALIGN_RIGHT },
+        { "Inclusive", 84, NUI_UI_ALIGN_RIGHT },
         { "Src File", 180, NUI_UI_ALIGN_LEFT },
         { "Lines",     78, NUI_UI_ALIGN_CENTER },
         { "Module",   120, NUI_UI_ALIGN_LEFT },
@@ -102,11 +104,11 @@ void draw_results_table(AppState& app, NuiUiRect r) {
     }
 
     int first = 0, end = 0;
-    nui_ui_begin_table(app.ui, "results_table", r, cols, 5, nrows, kRowH, &first, &end);
+    nui_ui_begin_table(app.ui, "results_table", r, cols, 6, nrows, kRowH, &first, &end);
     int hc = nui_ui_table_header_clicked(app.ui);
     if (hc >= 0) {
         if (app.sort_col == hc) app.sort_asc = !app.sort_asc;
-        else { app.sort_col = hc; app.sort_asc = (hc == 0 || hc == 2 || hc == 4); }
+        else { app.sort_col = hc; app.sort_asc = (hc == 0 || hc == 3 || hc == 5); }
         app_rebuild_table_rows(app);
     }
 
@@ -142,14 +144,23 @@ void draw_results_table(AppState& app, NuiUiRect r) {
             nui_ui_draw_text(app.ui, sc, sbuf, nullptr, th->text, NUI_UI_ALIGN_RIGHT);
         }
 
-        nui_ui_table_text(app.ui, 2, fs->file_name.c_str(), th->text_dim);
+        // Column 2: inclusive, samples with the function anywhere in the stack
+        char ibuf[64];
+        if (app.show_sample_counts) {
+            std::snprintf(ibuf, sizeof(ibuf), "%d", fs->inclusive_count);
+        } else {
+            std::snprintf(ibuf, sizeof(ibuf), "%.1f%%", 100.0 * static_cast<double>(fs->inclusive_count) / static_cast<double>(total_samples));
+        }
+        nui_ui_table_text(app.ui, 2, ibuf, th->text_dim);
+
+        nui_ui_table_text(app.ui, 3, fs->file_name.c_str(), th->text_dim);
 
         char lbuf[64] = "-";
         if (fs->max_line > 0 && fs->min_line <= fs->max_line) {
             std::snprintf(lbuf, sizeof(lbuf), "%d - %d", fs->min_line, fs->max_line);
         }
-        nui_ui_table_text(app.ui, 3, lbuf, th->text_dim);
-        nui_ui_table_text(app.ui, 4, fs->module_name.c_str(), th->text_dim);
+        nui_ui_table_text(app.ui, 4, lbuf, th->text_dim);
+        nui_ui_table_text(app.ui, 5, fs->module_name.c_str(), th->text_dim);
         nui_ui_pop_id(app.ui);
     }
     nui_ui_end_table(app.ui);

@@ -67,6 +67,18 @@ int main() {
           pd.displayed->sorted_function_samples[0]->function_name == "hot_func",
           "hot_func ranked #1");
 
+    // Inclusive: every sample has main and caller_a in its stack, once each,
+    // recursion included.
+    {
+        auto& fns = pd.displayed->function_samples;
+        CHECK(fns[lukesw::function_key("app", "main")].inclusive_count == 3 &&
+              fns[lukesw::function_key("app", "main")].sample_count == 0, "main: 3 inclusive, 0 own");
+        lukesw::ProfileData rec;
+        std::vector<lukesw::StackFrame> recursive = {{0x10, 0x10, 4, "fib", "", "app", 0}, {0x10, 0x10, 4, "fib", "", "app", 0}, {0x20, 0x20, 4, "main", "", "app", 0}};
+        rec.record_callstack(1, recursive);
+        CHECK(rec.thread_samples[1].function_samples[lukesw::function_key("app", "fib")].inclusive_count == 1, "fib twice in one stack counts once");
+    }
+
     // Whole call paths, outermost first, per thread.
     CHECK(pd.thread_samples[1001].folded_stacks.size() == 1 &&
           pd.thread_samples[1001].folded_stacks["main;caller_a;hot_func"] == 2, "folded path of tid 1001 counts 2 samples");
@@ -103,12 +115,13 @@ int main() {
         CHECK(fns[lukesw::function_key("liba.so", "helper")].sample_count == 1 &&
               fns[lukesw::function_key("libb.so", "helper")].sample_count == 2, "each helper keeps its own samples");
         const auto twins_path = std::filesystem::temp_directory_path() / "lukesw_test_twins.lsd";
-        CHECK(twins.save_lsd(twins_path), "save .lsd v4");
+        CHECK(twins.save_lsd(twins_path), "save .lsd");
         lukesw::ProfileData back;
-        CHECK(back.load_lsd(twins_path), "load .lsd v4");
+        CHECK(back.load_lsd(twins_path), "load .lsd");
         auto& loaded = back.thread_samples[7].function_samples;
         const auto& helper_b = loaded[lukesw::function_key("libb.so", "helper")];
         CHECK(loaded.size() == 3 && helper_b.sample_count == 2, "both helpers come back");
+        CHECK(loaded[lukesw::function_key("app", "main")].inclusive_count == 3, "inclusive comes back from .lsd");
         CHECK(helper_b.callgraph.size() == 2 && helper_b.callgraph.back().function_sample &&
               helper_b.callgraph.back().function_sample->function_name == "main" &&
               helper_b.callgraph.back().function_sample->module_name == "app" &&

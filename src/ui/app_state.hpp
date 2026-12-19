@@ -55,7 +55,7 @@ struct AppState {
     // Displayed function table state
     std::vector<FunctionSample*> table_rows;
     int selected_row = -1;
-    int sort_col = 1; // 0=Function, 1=Samples, 2=SrcFile, 3=Lines, 4=Module
+    int sort_col = 1; // 0=Function, 1=Samples, 2=Inclusive, 3=SrcFile, 4=Lines, 5=Module
     bool sort_asc = false;
     FunctionSample* active_fs = nullptr;
     std::string current_function;
