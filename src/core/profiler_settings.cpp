@@ -1,4 +1,5 @@
 #include "core/profiler_settings.hpp"
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -79,6 +80,8 @@ bool ProfilerSettings::save_as(const std::filesystem::path& path) {
     f << "sample frequency hz=" << sample_freq_hz << "\n";
     f << "include kernel=" << (include_kernel ? 1 : 0) << "\n";
     f << "debuginfod urls=" << debuginfod_urls << "\n";
+    // v11
+    f << "stack copy bytes=" << stack_copy_bytes << "\n";
 
     changed = false;
     return f.good();
@@ -182,9 +185,17 @@ bool ProfilerSettings::load(const std::filesystem::path& path) {
         if (read_kv(f, "include kernel", val)) include_kernel = (std::stoi(val) != 0);
         if (read_kv(f, "debuginfod urls", val)) debuginfod_urls = val;
     }
+    if (file_ver >= 11) {
+        if (read_kv(f, "stack copy bytes", val)) stack_copy_bytes = std::stoi(val);
+    }
 
     changed = false;
     return true;
+}
+
+int ProfilerSettings::stack_copy_or(int fallback) const {
+    const int bytes = stack_copy_bytes > 0 ? stack_copy_bytes : fallback;
+    return std::clamp(bytes, 1024, STACK_COPY_MAX) & ~7;
 }
 
 std::string ProfilerSettings::do_abbreviations(std::string input) const {
@@ -212,6 +223,7 @@ bool ProfilerSettings::operator==(const ProfilerSettings& rhs) const {
            sampling_start_delay == rhs.sampling_start_delay &&
            sampling_time == rhs.sampling_time &&
            sample_freq_hz == rhs.sample_freq_hz &&
+           stack_copy_bytes == rhs.stack_copy_bytes &&
            include_kernel == rhs.include_kernel &&
            backend == rhs.backend &&
            source_file_substitutions == rhs.source_file_substitutions &&

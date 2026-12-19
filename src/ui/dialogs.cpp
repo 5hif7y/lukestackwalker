@@ -138,6 +138,11 @@ void draw_wizard_modal(AppState& app) {
         nui_ui_label_dim(app.ui, "(perf_event_open)");
 
         nui_ui_row(app.ui, 3, spin_row, 28);
+        nui_ui_label(app.ui, "Stack Copy (bytes):");
+        nui_ui_spinbox(app.ui, "wiz_stack_bytes", &app.settings.stack_copy_bytes, 0, ProfilerSettings::STACK_COPY_MAX, 4096);
+        nui_ui_label_dim(app.ui, "0 = 8 KiB perf, 32 KiB ptrace");
+
+        nui_ui_row(app.ui, 3, spin_row, 28);
         nui_ui_label(app.ui, "Stack Sampling Depth:");
         nui_ui_spinbox(app.ui, "wiz_depth", &app.settings.sample_depth, 0, 256, 1);
         nui_ui_label_dim(app.ui, "frames (0 = unlimited)");

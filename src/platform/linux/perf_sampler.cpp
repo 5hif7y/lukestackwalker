@@ -36,11 +36,22 @@ constexpr uint64_t kX86_64RegsMask =
     (1ULL << PERF_REG_X86_R14) | (1ULL << PERF_REG_X86_R15);
 
 constexpr int kNumMaskRegs = 17;
-constexpr uint32_t kStackSampleBytes = 8192;
-// Each sample carries ~8.3 KiB (stack copy + registers + header). 128 pages (512 KiB with
-// 4 KiB pages) hold ~60 samples per thread, enough for one 25 ms poll interval at up to
-// ~2.4 kHz; RingBuf::init steps down when perf_event_mlock_kb / RLIMIT_MEMLOCK refuse it.
-constexpr size_t kRingDataPages = 128;
+constexpr int kStackSampleBytes = 8192; // when the settings leave it to the backend
+// A ring holds kRingSamples samples per thread, enough for one 25 ms poll interval at up
+// to ~2.4 kHz: 128 pages (512 KiB with 4 KiB pages) for samples of ~8.3 KiB (stack copy +
+// registers + header), more for larger copies. RingBuf::init steps down when
+// perf_event_mlock_kb / RLIMIT_MEMLOCK refuse it.
+constexpr size_t kRingSamples = 60;
+constexpr size_t kRingDataPagesMin = 128;
+constexpr size_t kRingDataPagesMax = 2048;
+
+size_t ring_data_pages(size_t stack_bytes) {
+    const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    const size_t wanted = (kRingSamples * (stack_bytes + 512) + page - 1) / page;
+    size_t pages = kRingDataPagesMin;
+    while (pages < wanted && pages < kRingDataPagesMax) pages *= 2;
+    return pages;
+}
 
 struct RingBuf {
     int fd = -1;
@@ -170,7 +181,9 @@ bool PerfEventSampler::run(const ProfilerSettings& settings,
     attr.sample_type = PERF_SAMPLE_IP | PERF_SAMPLE_TID | PERF_SAMPLE_TIME |
                        PERF_SAMPLE_REGS_USER | PERF_SAMPLE_STACK_USER;
     attr.sample_regs_user = kX86_64RegsMask;
-    attr.sample_stack_user = kStackSampleBytes;
+    const int stack_bytes = settings.stack_copy_or(kStackSampleBytes);
+    const size_t ring_pages = ring_data_pages(static_cast<size_t>(stack_bytes));
+    attr.sample_stack_user = static_cast<uint32_t>(stack_bytes);
     attr.exclude_kernel = settings.include_kernel ? 0 : 1;
     attr.exclude_hv = 1;
     attr.disabled = 1;
@@ -198,7 +211,7 @@ bool PerfEventSampler::run(const ProfilerSettings& settings,
         int fd = sys_perf_event_open(&tattr, tid, -1, -1, PERF_FLAG_FD_CLOEXEC);
         if (fd < 0) return false;
         auto rb = std::make_unique<RingBuf>();
-        if (!rb->init(fd, kRingDataPages)) {
+        if (!rb->init(fd, ring_pages)) {
             close(fd);
             return false;
         }

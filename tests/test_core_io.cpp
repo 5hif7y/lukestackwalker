@@ -35,11 +35,13 @@ int main() {
     ps.debug_info_paths.push_back("/usr/lib/debug");
     ps.symbol_abbreviations["std::__cxx11::basic_string<char>"] = "std::string";
     ps.environment_variables["FOO_BAR"] = "baz=1";
+    ps.stack_copy_bytes = 24576;
     CHECK(ps.save_as(lsp_path), "save .lsp");
 
     lukesw::ProfilerSettings ps2;
     CHECK(ps2.load(lsp_path), "load .lsp");
     CHECK(ps == ps2, "loaded ProfilerSettings equals saved");
+    CHECK(ps2.stack_copy_bytes == 24576 && ps2.stack_copy_or(8192) == 24576 && lukesw::ProfilerSettings{}.stack_copy_or(8192) == 8192, "stack copy bytes saved and defaulted");
     CHECK(ps2.do_abbreviations("void foo(std::__cxx11::basic_string<char>)") == "void foo(std::string)",
           "symbol abbreviations applied");
     std::filesystem::remove(lsp_path);
