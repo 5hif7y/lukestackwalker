@@ -13,6 +13,7 @@ namespace {
 const char* const kUsage =
     "Usage: lukesw-profiler [-in project.lsp] -out profile.lsd [-pid PID | --exe PATH [--args \"...\"]]\n"
     "                       [--time SECONDS] [--freq HZ] [--backend perf|ptrace] [--folded stacks.folded]\n"
+    "                       [--stack-bytes 1024..65528]\n"
     "Ctrl+C stops sampling and saves what was sampled; a second Ctrl+C quits at once.\n";
 
 // What SIGINT stops: the sampling loops of the backends end when it is set.
@@ -35,11 +36,12 @@ int main(int argc, char* argv[]) {
     int freq_hz = -1;
     std::string backend_override;
     std::string out_folded;
+    int stack_bytes = 0;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         static const char* const kTakesValue[] = {"-in", "--in", "-out", "--out", "-pid", "--pid", "--exe", "--args",
-                                                  "--time", "--freq", "--backend", "--folded"};
+                                                  "--time", "--freq", "--backend", "--folded", "--stack-bytes"};
         bool takes_value = false;
         for (const char* name : kTakesValue) takes_value = takes_value || a == name;
         if (takes_value && i + 1 >= argc) {
@@ -62,6 +64,12 @@ int main(int argc, char* argv[]) {
             freq_hz = std::atoi(argv[++i]);
         } else if (a == "--backend") {
             backend_override = argv[++i];
+        } else if (a == "--stack-bytes") {
+            stack_bytes = std::atoi(argv[++i]);
+            if (stack_bytes < 1024 || stack_bytes > lukesw::ProfilerSettings::STACK_COPY_MAX) {
+                std::fprintf(stderr, "Error: --stack-bytes is from 1024 to %d.\n", lukesw::ProfilerSettings::STACK_COPY_MAX);
+                return 1;
+            }
         } else if (a == "--folded") {
             out_folded = argv[++i];
         } else if (a == "-h" || a == "--help") {
@@ -102,6 +110,7 @@ int main(int argc, char* argv[]) {
         ps.sampling_time = duration_s;
     }
     if (freq_hz > 0) ps.sample_freq_hz = freq_hz;
+    if (stack_bytes > 0) ps.stack_copy_bytes = stack_bytes;
     if (backend_override == "perf") ps.backend = lukesw::SamplingBackend::PerfEvent;
     else if (backend_override == "ptrace") ps.backend = lukesw::SamplingBackend::Ptrace;
 

@@ -9,7 +9,7 @@
 static int checks = 0, failures = 0;
 #define CHECK(cond, msg) do { checks++; if (!(cond)) { failures++; std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, (msg)); } } while (0)
 
-static void run_backend_suite(lukesw::SamplingBackend kind, const char* tag, int freq_hz, uint64_t min_samples) {
+static void run_backend_suite(lukesw::SamplingBackend kind, const char* tag, int freq_hz, uint64_t min_samples, int stack_bytes = 0) {
     lukesw::ProfilerSettings ps;
     ps.attach_to_process = false;
     ps.executable = TEST_TARGET_BIN;
@@ -19,6 +19,7 @@ static void run_backend_suite(lukesw::SamplingBackend kind, const char* tag, int
     ps.sample_depth = 0;
     ps.use_debuginfod = false; // local target already has -g DWARF; keep test fast & offline
     ps.backend = kind;
+    ps.stack_copy_bytes = stack_bytes;
 
     auto backend = lukesw::create_sampler_backend(kind);
     lukesw::SamplingProgress prog;
@@ -90,6 +91,8 @@ int main() {
     run_backend_suite(lukesw::SamplingBackend::PerfEvent, "perf_event_open", 999, 50);
     // High rate: each sample carries an 8 KiB stack copy, so this is what fills the ring.
     run_backend_suite(lukesw::SamplingBackend::PerfEvent, "perf_event_open@4kHz", 4000, 200);
+    // The largest copy perf takes: the ring grows with it and still keeps every sample.
+    run_backend_suite(lukesw::SamplingBackend::PerfEvent, "perf_event_open@64KiB", 999, 50, lukesw::ProfilerSettings::STACK_COPY_MAX);
     run_backend_suite(lukesw::SamplingBackend::Ptrace, "ptrace+libdwfl", 250, 30);
 
     std::printf("%d checks, %d failures\n", checks, failures);

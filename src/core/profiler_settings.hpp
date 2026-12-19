@@ -12,7 +12,7 @@ enum class SamplingBackend {
 };
 
 struct ProfilerSettings {
-    static constexpr int CURRENT_VERSION = 10;
+    static constexpr int CURRENT_VERSION = 11;
     static constexpr int SAMPLINGTIME_MANUALCONTROL = -1;
 
     bool attach_to_process = true;
@@ -28,6 +28,13 @@ struct ProfilerSettings {
     int sampling_start_delay = SAMPLINGTIME_MANUALCONTROL;
     int sampling_time = SAMPLINGTIME_MANUALCONTROL;
     int sample_freq_hz = 999;
+    // Bytes of stack copied from the stack pointer up with each sample, which
+    // bounds how deep a stack unwinds. 0: what the backend takes by default.
+    int stack_copy_bytes = 0;
+    static constexpr int STACK_COPY_MAX = 65528; // what perf_event_open takes
+    // stack_copy_bytes for a backend that takes fallback by default: a multiple
+    // of 8 from 1024 to STACK_COPY_MAX.
+    int stack_copy_or(int fallback) const;
     bool include_kernel = false;
     SamplingBackend backend = SamplingBackend::PerfEvent;
 

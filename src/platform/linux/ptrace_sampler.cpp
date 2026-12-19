@@ -48,7 +48,7 @@ void snapshot_thread_times(pid_t pid, std::map<pid_t, ThreadTimeTrack>& tracks) 
 // Bytes of stack copied from RSP up for each sample. Unlike perf, which caps the
 // copy at 8 KiB in the kernel, the copy costs only process_vm_readv while the
 // thread is stopped, so deeper engine stacks still unwind to their roots.
-constexpr size_t kStackCopyBytes = 32 * 1024;
+constexpr int kStackCopyBytes = 32 * 1024; // when the settings leave it to the backend
 
 // user_regs_struct -> System V AMD64 DWARF register numbers (0..15, 16 = RIP).
 void x86_64_dwarf_regs(const user_regs_struct& r, uint64_t out[17]) {
@@ -307,7 +307,7 @@ bool PtraceSampler::run(const ProfilerSettings& settings,
     int64_t last_maps_ms = sample_start_ms;
     bool currently_paused = false;
     bool target_exited = false;
-    std::vector<uint8_t> stack_copy(kStackCopyBytes);
+    std::vector<uint8_t> stack_copy(static_cast<size_t>(settings.stack_copy_or(kStackCopyBytes)));
 
     while (!progress.finished_sampling.load()) {
         bool want_pause = progress.sampling_paused.load();
