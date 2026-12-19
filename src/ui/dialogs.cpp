@@ -312,7 +312,7 @@ void draw_process_picker_modal(AppState& app) {
 void draw_progress_modal(AppState& app) {
     // Pass open=nullptr so clicking outside doesn't accidentally kill an active profile session
     if (!app.modal_progress) return;
-    if (!nui_ui_begin_modal(app.ui, "Profiling Session", 440, 190, nullptr)) return;
+    if (!nui_ui_begin_modal(app.ui, "Profiling Session", 440, 214, nullptr)) return;
 
     auto& pr = app.progress;
     bool started = pr.started_sampling.load();
@@ -352,6 +352,14 @@ void draw_progress_modal(AppState& app) {
 
     nui_ui_row(app.ui, 1, nullptr, 26);
     nui_ui_label_ex(app.ui, status, nullptr, nui_ui_get_theme(app.ui)->text, NUI_UI_ALIGN_CENTER);
+    // Samples the kernel dropped are missing from the profile: say so while it samples.
+    const std::string lost = lost_samples_text(pr);
+    if (!lost.empty()) {
+        const bool warn = lost_samples_pct(pr) > kLostSamplesWarnPct;
+        nui_ui_row(app.ui, 1, nullptr, 20);
+        nui_ui_label_ex(app.ui, (std::string("Samples ") + lost).c_str(), nullptr,
+                        warn ? nui_ui_get_theme(app.ui)->warning : nui_ui_get_theme(app.ui)->text_dim, NUI_UI_ALIGN_CENTER);
+    }
     nui_ui_space(app.ui, 10);
 
     int btns[2] = { 0, 0 };
