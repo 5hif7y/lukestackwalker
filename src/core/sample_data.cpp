@@ -2,6 +2,7 @@
 #include "core/base64.hpp"
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <sstream>
 
@@ -109,6 +110,15 @@ void append_folded_name(std::string& out, const std::string& name) {
 }
 } // namespace
 
+std::string function_key(const std::string& module_name, const std::string& function_name) {
+    std::string key;
+    key.reserve(module_name.size() + 1 + function_name.size());
+    key += module_name;
+    key += '\x1f'; // in neither a path nor a symbol
+    key += function_name;
+    return key;
+}
+
 void ProfileData::record_callstack(uint32_t tid, const std::vector<StackFrame>& frames) {
     if (frames.empty()) return;
     ThreadSampleInfo& tsi = thread_samples[tid];
@@ -138,15 +148,17 @@ void ProfileData::record_callstack(uint32_t tid, const std::vector<StackFrame>& 
             tsi.top_of_stack_ip_samples[fr.pc]++;
         }
 
-        auto it = tsi.function_samples.find(name);
+        const std::string key = function_key(fr.module_name, name);
+        auto it = tsi.function_samples.find(key);
         if (it == tsi.function_samples.end()) {
             FunctionSample fs;
             fs.function_name = name;
+            fs.module_name = fr.module_name;
             if (fr.line_number > 0) {
                 fs.min_line = fr.line_number;
                 fs.max_line = fr.line_number;
             }
-            auto [ins, _] = tsi.function_samples.emplace(name, std::move(fs));
+            auto [ins, _] = tsi.function_samples.emplace(key, std::move(fs));
             it = ins;
             Caller self_caller;
             self_caller.function_sample = &it->second;
@@ -156,7 +168,6 @@ void ProfileData::record_callstack(uint32_t tid, const std::vector<StackFrame>& 
         FunctionSample& fs = it->second;
         path.push_back(&fs.function_name);
         if (fs.file_name.empty() && !fr.file_name.empty()) fs.file_name = fr.file_name;
-        if (fs.module_name.empty() && !fr.module_name.empty()) fs.module_name = fr.module_name;
         if (fr.line_number > 0) {
             if (fr.line_number < fs.min_line) fs.min_line = fr.line_number;
             if (fr.line_number > fs.max_line) fs.max_line = fr.line_number;
@@ -314,7 +325,7 @@ void ProfileData::produce_display_data() {
                     Caller c;
                     c.line_number = sc.line_number;
                     c.sample_count = sc.sample_count;
-                    c.function_sample = &summed_display.function_samples[sc.function_sample->function_name];
+                    c.function_sample = &summed_display.function_samples[function_key(*sc.function_sample)];
                     dst_fs.callgraph.push_back(std::move(c));
                 }
             }
@@ -369,11 +380,14 @@ bool ProfileData::save_lsd(const std::filesystem::path& path) {
             out << fs.max_line << "\n";
             out << fs.min_line << "\n";
         }
+        std::map<const FunctionSample*, int> place;
+        for (const auto& [_, fs] : tsi.function_samples) place.emplace(&fs, static_cast<int>(place.size()));
         for (auto& [_, fs] : tsi.function_samples) {
             out << "Callers " << fs.callgraph.size() << "\n";
             int ord = 0;
             for (auto& c : fs.callgraph) {
-                out << (c.function_sample ? c.function_sample->function_name : "") << "\n";
+                auto at = place.find(c.function_sample);
+                out << (at != place.end() ? at->second : -1) << "\n";
                 out << c.sample_count << "\n";
                 out << c.line_number << "\n";
                 c.ordinal_for_saving = ord++;
@@ -457,12 +471,17 @@ bool ProfileData::load_lsd(const std::filesystem::path& path) {
         }
         skip_rest_of_line(in);
 
+        // Up to version 3 a caller names its function, after 3 gives its place.
+        std::vector<FunctionSample*> in_order;
+        std::map<std::string, FunctionSample*> by_name;
         for (int i = 0; i < n_fs; ++i) {
             std::string fname, srcfile, mod;
             if (!read_line_trimmed(in, fname)) return false;
             if (!read_line_trimmed(in, srcfile)) return false;
             if (!read_line_trimmed(in, mod)) return false;
-            FunctionSample& fs = tsi.function_samples[fname];
+            FunctionSample& fs = tsi.function_samples[function_key(mod, fname)];
+            in_order.push_back(&fs);
+            by_name.emplace(fname, &fs);
             fs.function_name = fname;
             fs.file_name = srcfile;
             fs.module_name = mod;
@@ -470,7 +489,8 @@ bool ProfileData::load_lsd(const std::filesystem::path& path) {
             skip_rest_of_line(in);
         }
 
-        for (auto& [_, fs] : tsi.function_samples) {
+        for (FunctionSample* order : in_order) {
+            FunctionSample& fs = *order;
             if (!expect_word(in, "Callers")) return false;
             int n_callers = 0;
             if (!(in >> n_callers)) return false;
@@ -479,7 +499,16 @@ bool ProfileData::load_lsd(const std::filesystem::path& path) {
                 std::string cname;
                 if (!read_line_trimmed(in, cname)) return false;
                 Caller c;
-                c.function_sample = &tsi.function_samples[cname];
+                if (file_ver > 3) {
+                    char* end = nullptr;
+                    const long at = std::strtol(cname.c_str(), &end, 10);
+                    if (end == cname.c_str() || at < 0 || at >= static_cast<long>(in_order.size())) return false;
+                    c.function_sample = in_order[static_cast<size_t>(at)];
+                } else {
+                    auto named = by_name.find(cname);
+                    if (named == by_name.end()) return false;
+                    c.function_sample = named->second;
+                }
                 if (!(in >> c.sample_count >> c.line_number)) return false;
                 skip_rest_of_line(in);
                 c.ordinal_for_saving = nc;
@@ -487,7 +516,8 @@ bool ProfileData::load_lsd(const std::filesystem::path& path) {
             }
         }
 
-        for (auto& [_, fs] : tsi.function_samples) {
+        for (FunctionSample* order : in_order) {
+            FunctionSample& fs = *order;
             for (auto& c : fs.callgraph) {
                 if (!expect_word(in, "Callees")) return false;
                 int n_callees = 0;

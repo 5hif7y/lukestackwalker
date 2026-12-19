@@ -82,12 +82,61 @@ int main() {
     std::filesystem::remove(folded_path);
 
     const auto lsd_path = std::filesystem::temp_directory_path() / "lukesw_test_profile.lsd";
-    CHECK(pd.save_lsd(lsd_path), "save .lsd v3");
+    CHECK(pd.save_lsd(lsd_path), "save .lsd");
     lukesw::ProfileData pd2;
-    CHECK(pd2.load_lsd(lsd_path), "load .lsd v3");
+    CHECK(pd2.load_lsd(lsd_path), "load .lsd");
     CHECK(pd2.thread_samples.size() == 2, "2 threads reloaded from .lsd");
     CHECK(pd2.target_process_memory.size() == 1, "memory dump reloaded from .lsd");
     std::filesystem::remove(lsd_path);
+
+    // 3b. Two functions of one name in two modules stay two, through .lsd v4,
+    // and a file of version 3 still loads.
+    {
+        lukesw::ProfileData twins;
+        std::vector<lukesw::StackFrame> in_a = {{0x1004, 0x1000, 16, "helper", "", "liba.so", 0}, {0x2004, 0x2000, 16, "main", "", "app", 0}};
+        std::vector<lukesw::StackFrame> in_b = {{0x3004, 0x3000, 16, "helper", "", "libb.so", 0}, {0x2004, 0x2000, 16, "main", "", "app", 0}};
+        twins.record_callstack(7, in_a);
+        twins.record_callstack(7, in_b);
+        twins.record_callstack(7, in_b);
+        auto& fns = twins.thread_samples[7].function_samples;
+        CHECK(fns.size() == 3, "helper of liba, helper of libb and main");
+        CHECK(fns[lukesw::function_key("liba.so", "helper")].sample_count == 1 &&
+              fns[lukesw::function_key("libb.so", "helper")].sample_count == 2, "each helper keeps its own samples");
+        const auto twins_path = std::filesystem::temp_directory_path() / "lukesw_test_twins.lsd";
+        CHECK(twins.save_lsd(twins_path), "save .lsd v4");
+        lukesw::ProfileData back;
+        CHECK(back.load_lsd(twins_path), "load .lsd v4");
+        auto& loaded = back.thread_samples[7].function_samples;
+        const auto& helper_b = loaded[lukesw::function_key("libb.so", "helper")];
+        CHECK(loaded.size() == 3 && helper_b.sample_count == 2, "both helpers come back");
+        CHECK(helper_b.callgraph.size() == 2 && helper_b.callgraph.back().function_sample &&
+              helper_b.callgraph.back().function_sample->function_name == "main" &&
+              helper_b.callgraph.back().function_sample->module_name == "app" &&
+              helper_b.callgraph.back().calls_from_here.size() == 1 &&
+              helper_b.callgraph.back().calls_from_here.front().target == &helper_b.callgraph.front(),
+              "the caller of libb's helper is main, calling into it");
+        std::filesystem::remove(twins_path);
+
+        const auto v3_path = std::filesystem::temp_directory_path() / "lukesw_test_v3.lsd";
+        {
+            std::ofstream v3(v3_path);
+            v3 << "Luke_Stackwalker_Data_(LSD)_file_version 3\nSamples_are_from_X86 0\nThreads 1\nThread_ID 9\n"
+                  "Total_Samples 2\nFunction_samples 2\nKernelTime 0\nUserTime 0\nRunningTime 0\n"
+                  "zeta\n\nm\n2\n-1\n2147483647\nalpha\n\nm\n0\n-1\n2147483647\n"
+                  "Callers 2\nzeta\n2\n-1\nalpha\n2\n-1\nCallers 1\nalpha\n0\n-1\n"
+                  "Callees 0\nCallees 1\n2\n0\nCallees 0\n"
+                  "Files 0\nTop-of-stack-IP-samples 0\nMemory_dumps 0\n";
+        }
+        lukesw::ProfileData old;
+        CHECK(old.load_lsd(v3_path), "load .lsd v3");
+        auto& zeta = old.thread_samples[9].function_samples[lukesw::function_key("m", "zeta")];
+        CHECK(zeta.sample_count == 2 && zeta.callgraph.size() == 2 &&
+              zeta.callgraph.back().function_sample->function_name == "alpha" &&
+              zeta.callgraph.back().calls_from_here.size() == 1 &&
+              zeta.callgraph.back().calls_from_here.front().target == &zeta.callgraph.front(),
+              "v3 callers and callees keep the order of the file");
+        std::filesystem::remove(v3_path);
+    }
 
     // 4. Zydis x86-64 disassembly
     lukesw::DisasmResult dis;

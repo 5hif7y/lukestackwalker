@@ -552,7 +552,7 @@ void app_select_row(AppState& app, int row) {
     // Update status bar with per-thread sample breakdown for this function
     std::multimap<int, uint32_t, std::greater<int>> per_thread;
     for (const auto& [tid, tsi] : app.profile.thread_samples) {
-        auto it = tsi.function_samples.find(app.active_fs->function_name);
+        auto it = tsi.function_samples.find(function_key(*app.active_fs));
         if (it != tsi.function_samples.end() && it->second.sample_count > 0) {
             per_thread.emplace(it->second.sample_count, tid);
         }
