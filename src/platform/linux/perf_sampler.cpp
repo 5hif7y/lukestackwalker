@@ -37,6 +37,10 @@ constexpr uint64_t kX86_64RegsMask =
 
 constexpr int kNumMaskRegs = 17;
 constexpr uint32_t kStackSampleBytes = 8192;
+// Each sample carries ~8.3 KiB (stack copy + registers + header). 128 pages (512 KiB with
+// 4 KiB pages) hold ~60 samples per thread, enough for one 25 ms poll interval at up to
+// ~2.4 kHz; RingBuf::init steps down when perf_event_mlock_kb / RLIMIT_MEMLOCK refuse it.
+constexpr size_t kRingDataPages = 128;
 
 struct RingBuf {
     int fd = -1;
@@ -45,7 +49,7 @@ struct RingBuf {
     size_t data_size = 0; // power of 2
     size_t page_size = 4096;
 
-    bool init(int event_fd, size_t max_data_pages = 16) {
+    bool init(int event_fd, size_t max_data_pages) {
         fd = event_fd;
         page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
         // Step down power-of-two ring size to stay within /proc/sys/kernel/perf_event_mlock_kb
@@ -194,7 +198,7 @@ bool PerfEventSampler::run(const ProfilerSettings& settings,
         int fd = sys_perf_event_open(&tattr, tid, -1, -1, PERF_FLAG_FD_CLOEXEC);
         if (fd < 0) return false;
         auto rb = std::make_unique<RingBuf>();
-        if (!rb->init(fd, 16)) {
+        if (!rb->init(fd, kRingDataPages)) {
             close(fd);
             return false;
         }

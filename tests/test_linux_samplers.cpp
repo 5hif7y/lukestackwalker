@@ -30,6 +30,11 @@ static void run_backend_suite(lukesw::SamplingBackend kind, const char* tag, int
     bool ok = backend->run(ps, 0, prog, profile, log_cb);
     CHECK(ok, (std::string(tag) + ": run succeeds on multi-threaded target without root").c_str());
     CHECK(prog.samples_taken.load() >= min_samples, (std::string(tag) + ": collected expected minimum samples").c_str());
+    // A full ring drops samples silently from the profile; the kernel only reports how many.
+    const uint64_t taken = prog.samples_taken.load();
+    const uint64_t lost = prog.lost_samples.load();
+    CHECK(lost * 100 <= (taken + lost) * 2, (std::string(tag) + ": lost at most 2% of samples (" +
+                                             std::to_string(lost) + " of " + std::to_string(taken + lost) + ")").c_str());
     CHECK(profile.thread_samples.size() >= 2, (std::string(tag) + ": captured samples across >= 2 threads").c_str());
 
     // Select all threads for unified inspection
@@ -83,6 +88,8 @@ int main() {
     CHECK(!procs.empty(), "enumerate_processes returns running processes");
 
     run_backend_suite(lukesw::SamplingBackend::PerfEvent, "perf_event_open", 999, 50);
+    // High rate: each sample carries an 8 KiB stack copy, so this is what fills the ring.
+    run_backend_suite(lukesw::SamplingBackend::PerfEvent, "perf_event_open@4kHz", 4000, 200);
     run_backend_suite(lukesw::SamplingBackend::Ptrace, "ptrace+libdwfl", 250, 30);
 
     std::printf("%d checks, %d failures\n", checks, failures);
