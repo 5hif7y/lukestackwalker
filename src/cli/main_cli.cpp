@@ -18,10 +18,12 @@ const char* const kUsage =
 
 // What SIGINT stops: the sampling loops of the backends end when it is set.
 // An atomic<bool> store is lock-free, so the handler may make it.
-std::atomic<bool>* g_finish = nullptr;
+lukesw::SamplingProgress* g_progress = nullptr;
 
 void on_interrupt(int) {
-    if (g_finish) g_finish->store(true);
+    if (!g_progress) return;
+    g_progress->stop_requested.store(true);
+    g_progress->finished_sampling.store(true);
 }
 
 } // namespace
@@ -130,14 +132,14 @@ int main(int argc, char* argv[]) {
         std::fflush(err ? stderr : stdout);
     };
 
-    g_finish = &prog.finished_sampling;
+    g_progress = &prog;
     struct sigaction interrupt = {};
     interrupt.sa_handler = on_interrupt;
     interrupt.sa_flags = SA_RESETHAND; // the second Ctrl+C takes the default action
     sigaction(SIGINT, &interrupt, nullptr);
     const bool ran = sampler->run(ps, pid, prog, data, log_cb);
     signal(SIGINT, SIG_DFL);
-    g_finish = nullptr;
+    g_progress = nullptr;
     if (!ran) {
         std::fprintf(stderr, "Profiling failed.\n");
         return 2;

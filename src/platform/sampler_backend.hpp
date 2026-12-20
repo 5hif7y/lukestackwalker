@@ -28,6 +28,8 @@ struct SamplingProgress {
     std::atomic<bool> finished_sampling{ false };
     std::atomic<int> samples_taken{ 0 };
     std::atomic<uint64_t> lost_samples{ 0 };
+    // A stop asked for before the run began (Ctrl+C right away): reset keeps it.
+    std::atomic<bool> stop_requested{ false };
 
     void reset() {
         total_modules = 0;
@@ -36,7 +38,7 @@ struct SamplingProgress {
         seconds_left_to_profile = 0;
         started_sampling = false;
         sampling_paused = false;
-        finished_sampling = false;
+        finished_sampling = stop_requested.load();
         samples_taken = 0;
         lost_samples = 0;
     }
