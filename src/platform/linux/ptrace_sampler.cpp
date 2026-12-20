@@ -128,13 +128,47 @@ int wait_tid_interrupted(pid_t tid, int& out_status) {
     }
 }
 
+// The signal of a signal-delivery stop, which the resume delivers. With
+// PTRACE_SEIZE and no exec or syscall tracing, a SIGTRAP there is the
+// program's own, delivered too; event stops (STOP, CLONE...) carry none.
 int signal_to_forward_on_resume(int wait_status) {
     if (!WIFSTOPPED(wait_status)) return 0;
     const int event = (wait_status >> 16) & 0xFFFF;
     if (event != 0) return 0; // PTRACE_EVENT_STOP / CLONE / EXIT / etc.
+    return WSTOPSIG(wait_status);
+}
+
+// A group-stop: job control stopped the program (SIGSTOP, SIGTSTP, SIGTTIN,
+// SIGTTOU), which a seized thread reports as PTRACE_EVENT_STOP with that signal.
+bool group_stop(int wait_status) {
+    if (!WIFSTOPPED(wait_status) || (wait_status >> 16) != PTRACE_EVENT_STOP) return false;
     const int sig = WSTOPSIG(wait_status);
-    if (sig == SIGTRAP) return 0;
-    return sig;
+    return sig == SIGSTOP || sig == SIGTSTP || sig == SIGTTIN || sig == SIGTTOU;
+}
+
+enum class Resumed { Running, Listening, Gone };
+
+// Resumes tid from the stop in wait_status: a group-stop with PTRACE_LISTEN,
+// so the program stays stopped as it was asked to be (Ctrl+Z, kill -STOP) and
+// reports again when SIGCONT wakes it; any other stop with PTRACE_CONT,
+// delivering the signal it was stopped to receive.
+Resumed resume_thread(pid_t tid, int wait_status) {
+    if (group_stop(wait_status)) {
+        if (ptrace(PTRACE_LISTEN, tid, 0, 0) == 0) return Resumed::Listening;
+        return errno == ESRCH ? Resumed::Gone : Resumed::Running;
+    }
+    const long forward = signal_to_forward_on_resume(wait_status);
+    if (ptrace(PTRACE_CONT, tid, 0, reinterpret_cast<void*>(forward)) == 0) return Resumed::Running;
+    return errno == ESRCH ? Resumed::Gone : Resumed::Running;
+}
+
+// Lets go of a process a traced thread created with clone() without
+// CLONE_THREAD: traced from its first stop, as TRACECLONE does, but not a
+// thread of the target. Its first stop always comes.
+void let_go(pid_t pid) {
+    int st = 0;
+    while (waitpid(pid, &st, __WALL) < 0 && errno == EINTR) {}
+    if (WIFSTOPPED(st)) ptrace(PTRACE_DETACH, pid, 0, 0);
 }
 
 // The thread a traced thread just created, when the stop in wait_status is the
@@ -191,6 +225,18 @@ bool PtraceSampler::run(const ProfilerSettings& settings,
     }
 
     std::set<pid_t> seized_tids;
+    // Threads in a group-stop, resumed with PTRACE_LISTEN: not sampled until
+    // SIGCONT wakes them and they report again.
+    std::set<pid_t> listening;
+    // What clone() created: a thread of the target, or a process of its own.
+    auto is_thread = [&](pid_t born) {
+        return thread_state(target_pid, born) != 0;
+    };
+    // Whether tid is the group leader, gone zombie while other threads run on
+    // (pthread_exit of main): it reports no stop until every thread ends.
+    auto zombie_leader = [&](pid_t tid) {
+        return tid == target_pid && thread_state(target_pid, tid) == 'Z';
+    };
     // Threads PTRACE_DETACH refused: they stay traced by us, so when they die only
     // our waitpid(__WALL) reaps them, and until then their group leader cannot be.
     std::vector<pid_t> undetached_tids;
@@ -206,6 +252,7 @@ bool PtraceSampler::run(const ProfilerSettings& settings,
             if (!done.insert(tid).second) continue;
             int st = 0;
             pid_t r = waitpid(tid, &st, __WALL | WNOHANG);
+            if (r == 0 && zombie_leader(tid)) continue; // no stop would come: waiting hung "Stop"
             if (r == 0) {
                 // PTRACE_DETACH needs the thread stopped. A bounded wait here gave up
                 // before the scheduler ran the thread (stops took up to ~75 ms under
@@ -216,7 +263,10 @@ bool PtraceSampler::run(const ProfilerSettings& settings,
             } else if (r == tid && !WIFSTOPPED(st)) {
                 continue; // exited and reaped
             }
-            if (const pid_t born = cloned_thread(tid, st)) pending.push_back(born);
+            if (const pid_t born = cloned_thread(tid, st)) {
+                if (is_thread(born)) pending.push_back(born);
+                else let_go(born);
+            }
             // The stop collected may be a signal on its way to the thread rather
             // than our interrupt: the detach delivers it, or it would be lost.
             const long forward = signal_to_forward_on_resume(st);
@@ -265,6 +315,9 @@ bool PtraceSampler::run(const ProfilerSettings& settings,
     if (we_launched && child.go_pipe_write >= 0) {
         close(child.go_pipe_write);
         child.go_pipe_write = -1;
+        // Until it has run execve: what is read of it next (its word size, its
+        // modules) is of the program, not of this process forked.
+        wait_for_exec(target_pid, 2000);
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
         int st = 0;
         if (waitpid(target_pid, &st, WNOHANG) == target_pid) {
@@ -304,7 +357,8 @@ bool PtraceSampler::run(const ProfilerSettings& settings,
 
     // Initialize libdwfl + libdebuginfod for the target process
     SymbolResolver resolver;
-    if (!resolver.init_for_process(target_pid, settings, progress, log)) {
+    // Through a thread still running: a zombie leader has no maps to read.
+    if (!resolver.init_for_process(live_thread(target_pid) ? live_thread(target_pid) : target_pid, settings, progress, log)) {
         cleanup_all();
         progress.finished_sampling = true;
         return false;
@@ -322,7 +376,13 @@ bool PtraceSampler::run(const ProfilerSettings& settings,
         // instruction, so a short one is sampled too, which the refresh of the
         // list every 100 ms would miss.
         if (ptrace(PTRACE_SEIZE, tid, 0, reinterpret_cast<void*>(static_cast<uintptr_t>(PTRACE_O_TRACECLONE))) != 0) {
-            return false;
+            // Traced already, by us: a clone whose new thread we could not
+            // learn of (PTRACE_GETEVENTMSG failed). It is ours to sample.
+            const int why = errno;
+            if (why != EPERM || thread_tracer(tid) != getpid()) {
+                errno = why; // what the caller reports
+                return false;
+            }
         }
         seized_tids.insert(tid);
         return true;
@@ -379,10 +439,14 @@ bool PtraceSampler::run(const ProfilerSettings& settings,
                 continue;
             }
             if (!WIFSTOPPED(st)) continue;
-            if (const pid_t born = cloned_thread(tid, st)) seized_tids.insert(born);
-            const long forward = signal_to_forward_on_resume(st);
-            if (ptrace(PTRACE_CONT, tid, 0, reinterpret_cast<void*>(forward)) != 0 && errno == ESRCH) {
-                seized_tids.erase(tid);
+            if (const pid_t born = cloned_thread(tid, st)) {
+                if (is_thread(born)) seized_tids.insert(born);
+                else let_go(born);
+            }
+            switch (resume_thread(tid, st)) {
+            case Resumed::Listening: listening.insert(tid); break;
+            case Resumed::Gone: seized_tids.erase(tid); listening.erase(tid); break;
+            case Resumed::Running: listening.erase(tid); break;
             }
         }
     };
@@ -424,6 +488,18 @@ bool PtraceSampler::run(const ProfilerSettings& settings,
                 seized_tids.erase(tid);
                 continue;
             }
+            // Stopped by job control: not sampled, nor woken, until SIGCONT.
+            if (listening.count(tid)) {
+                if (already_stopped) {
+                    switch (resume_thread(tid, st)) {
+                    case Resumed::Listening: break;
+                    case Resumed::Gone: seized_tids.erase(tid); listening.erase(tid); break;
+                    case Resumed::Running: listening.erase(tid); break;
+                    }
+                }
+                continue;
+            }
+            if (!already_stopped && zombie_leader(tid)) continue;
 
             const auto stop_begin = std::chrono::steady_clock::now();
             if (!already_stopped) {
@@ -441,7 +517,10 @@ bool PtraceSampler::run(const ProfilerSettings& settings,
                 }
             }
 
-            if (const pid_t born = cloned_thread(tid, st)) seized_tids.insert(born);
+            if (const pid_t born = cloned_thread(tid, st)) {
+                if (is_thread(born)) seized_tids.insert(born);
+                else let_go(born);
+            }
 
             // Copy only what the unwinder reads, then resume the thread at once.
             user_regs_struct raw_regs{};
@@ -450,12 +529,14 @@ bool PtraceSampler::run(const ProfilerSettings& settings,
             size_t stack_bytes = 0;
             if (have_regs) {
                 regs = unwind_regs_from_ptrace(raw_regs, resolver.target_is_32());
-                read_remote_memory(target_pid, regs.sp, stack_copy.data(), stack_copy.size(), &stack_bytes);
+                // Through the thread itself: it shares the memory of the process, which a zombie leader no longer shows.
+                read_remote_memory(tid, regs.sp, stack_copy.data(), stack_copy.size(), &stack_bytes);
             }
 
-            const int fwd_sig = signal_to_forward_on_resume(st);
-            if (ptrace(PTRACE_CONT, tid, 0, reinterpret_cast<void*>(static_cast<uintptr_t>(fwd_sig))) != 0) {
-                if (errno == ESRCH) seized_tids.erase(tid);
+            switch (resume_thread(tid, st)) {
+            case Resumed::Listening: listening.insert(tid); break;
+            case Resumed::Gone: seized_tids.erase(tid); break;
+            case Resumed::Running: break;
             }
             const double stopped_us = std::chrono::duration<double, std::micro>(
                 std::chrono::steady_clock::now() - stop_begin).count();
@@ -483,7 +564,7 @@ bool PtraceSampler::run(const ProfilerSettings& settings,
                 const StackFrame& top = frames[0];
                 if (top.sym_start != 0 && !out_profile.has_memory_block(top.sym_start)) {
                     std::vector<uint8_t> code_bytes;
-                    resolver.read_function_bytes(target_pid, top.sym_start, top.sym_size, code_bytes);
+                    resolver.read_function_bytes(tid, top.sym_start, top.sym_size, code_bytes);
                     out_profile.add_memory_block(top.sym_start, top.function_name, top.module_name, std::move(code_bytes));
                 }
                 out_profile.record_callstack(static_cast<uint32_t>(tid), frames);
@@ -500,7 +581,7 @@ bool PtraceSampler::run(const ProfilerSettings& settings,
             last_refresh_ms = now;
         }
         if (now - last_maps_ms >= 1000) {
-            resolver.refresh_modules(target_pid);
+            if (const pid_t live = live_thread(target_pid)) resolver.refresh_modules(live);
             last_maps_ms = now;
         }
 

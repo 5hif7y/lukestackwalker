@@ -2,13 +2,19 @@
 #include "core/disassembler.hpp"
 #include "core/profiler_settings.hpp"
 #include "core/sample_data.hpp"
+#include "platform/linux/procfs.hpp"
 #include "platform/sampler_backend.hpp"
 #include <cerrno>
+#include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <fstream>
 #include <linux/perf_event.h>
 #include <string>
+#include <sys/resource.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 
 // ctest reads this exit code as "skipped" (SKIP_RETURN_CODE in CMakeLists.txt).
@@ -151,6 +157,102 @@ static void run_short_threads(lukesw::SamplingBackend kind, const char* tag) {
     CHECK(threads >= 25, (std::string(tag) + ": sampled most short threads (" + std::to_string(threads) + ")").c_str());
 }
 
+// Settings to launch the test target with args, sampling for a second.
+static lukesw::ProfilerSettings target_settings(lukesw::SamplingBackend kind, const char* args, int freq_hz) {
+    lukesw::ProfilerSettings ps;
+    ps.attach_to_process = false;
+    ps.executable = TEST_TARGET_BIN;
+    ps.command_line_args = args;
+    ps.sampling_start_delay = 0;
+    ps.sampling_time = 1;
+    ps.sample_freq_hz = freq_hz;
+    ps.sample_depth = 0;
+    ps.use_debuginfod = false;
+    ps.backend = kind;
+    return ps;
+}
+
+static void quiet(bool, const std::string&) {}
+
+// The main thread ends first and the leader stays a zombie: ptrace neither
+// waits on it every sweep (which held the rate to ~66 Hz) nor at the end
+// (which hung "Stop").
+static void run_leader_exit() {
+    auto ps = target_settings(lukesw::SamplingBackend::Ptrace, "leader-exit", 250);
+    auto backend = lukesw::create_sampler_backend(ps.backend);
+    lukesw::SamplingProgress prog;
+    lukesw::ProfileData profile;
+    const auto begin = std::chrono::steady_clock::now();
+    const bool ok = backend->run(ps, 0, prog, profile, quiet);
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
+    CHECK(ok && seconds < 3.5, ("ptrace with a zombie leader: the run ends (" + std::to_string(seconds) + " s)").c_str());
+    CHECK(prog.samples_taken.load() >= 150, ("ptrace with a zombie leader: samples at the rate asked (" +
+                                             std::to_string(prog.samples_taken.load()) + " at 250 Hz)").c_str());
+}
+
+// A program stopped by job control while sampled stays stopped (PTRACE_LISTEN,
+// not PTRACE_CONT), runs again on SIGCONT, and keeps running once detached.
+static void run_job_control() {
+    const pid_t pid = fork();
+    if (pid == 0) {
+        execl(TEST_TARGET_BIN, TEST_TARGET_BIN, static_cast<char*>(nullptr));
+        _exit(127);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    auto ps = target_settings(lukesw::SamplingBackend::Ptrace, "", 250);
+    ps.attach_to_process = true;
+    auto backend = lukesw::create_sampler_backend(ps.backend);
+    lukesw::SamplingProgress prog;
+    lukesw::ProfileData profile;
+    char stopped = 0, woken = 0;
+    std::thread signals([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        kill(pid, SIGSTOP);
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        stopped = lukesw::thread_state(pid, pid);
+        kill(pid, SIGCONT);
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        woken = lukesw::thread_state(pid, pid);
+    });
+    const bool ok = backend->run(ps, static_cast<uint32_t>(pid), prog, profile, quiet);
+    signals.join();
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const char after = lukesw::thread_state(pid, pid);
+    kill(pid, SIGKILL);
+    waitpid(pid, nullptr, 0);
+    CHECK(ok, "ptrace attached to a program stopped and woken while sampled");
+    CHECK(stopped == 'T' || stopped == 't', (std::string("SIGSTOP stops it while sampled (state ") + (stopped ? stopped : '?') + ")").c_str());
+    CHECK(woken == 'R' || woken == 'S', (std::string("SIGCONT runs it again (state ") + (woken ? woken : '?') + ")").c_str());
+    CHECK(after == 'R' || after == 'S', (std::string("detached, it runs on (state ") + (after ? after : '?') + ")").c_str());
+}
+
+// Threads that end while sampling is paused: perf gets no PERF_RECORD_EXIT for
+// them, and their hung-up fds must not make the loop spin.
+static void run_paused_short_threads() {
+    auto ps = target_settings(lukesw::SamplingBackend::PerfEvent, "short", 999);
+    auto backend = lukesw::create_sampler_backend(ps.backend);
+    lukesw::SamplingProgress prog;
+    lukesw::ProfileData profile;
+    std::thread pause([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        prog.sampling_paused = true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(800));
+        prog.sampling_paused = false;
+    });
+    rusage before{}, after{};
+    getrusage(RUSAGE_SELF, &before);
+    const auto begin = std::chrono::steady_clock::now();
+    const bool ok = backend->run(ps, 0, prog, profile, quiet);
+    const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
+    pause.join();
+    getrusage(RUSAGE_SELF, &after);
+    auto seconds = [](const timeval& t) { return static_cast<double>(t.tv_sec) + static_cast<double>(t.tv_usec) / 1e6; };
+    const double cpu = seconds(after.ru_utime) - seconds(before.ru_utime) + seconds(after.ru_stime) - seconds(before.ru_stime);
+    CHECK(ok, "perf with threads ending while paused");
+    CHECK(cpu < wall * 0.6, ("perf with threads ending while paused: no spin (" + std::to_string(cpu) + " s of CPU in " +
+                             std::to_string(wall) + " s)").c_str());
+}
+
 int main() {
     if (const char* why = sampling_forbidden()) {
         std::printf("skipped: %s\n", why);
@@ -181,6 +283,9 @@ int main() {
     }
     run_short_threads(lukesw::SamplingBackend::PerfEvent, "perf_event_open short threads");
     run_short_threads(lukesw::SamplingBackend::Ptrace, "ptrace short threads");
+    run_leader_exit();
+    run_job_control();
+    run_paused_short_threads();
 
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

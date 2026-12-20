@@ -1,4 +1,5 @@
 #include <atomic>
+#include <pthread.h>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -39,6 +40,15 @@ __attribute__((noinline)) void short_entry() {
 }
 
 int main(int argc, char** argv) {
+    // The main thread ends first (pthread_exit) while a worker burns on: the
+    // group leader stays a zombie until the worker ends.
+    if (argc > 1 && std::string(argv[1]) == "leader-exit") {
+        std::thread([] {
+            const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+            while (std::chrono::steady_clock::now() < end) burn_alpha(2000);
+        }).detach();
+        pthread_exit(nullptr);
+    }
     if (argc > 1 && std::string(argv[1]) == "short") {
         const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(4);
         while (std::chrono::steady_clock::now() < end) {

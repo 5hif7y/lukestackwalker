@@ -257,6 +257,8 @@ bool PerfEventSampler::run(const ProfilerSettings& settings,
     if (we_launched && child.go_pipe_write >= 0) {
         close(child.go_pipe_write);
         child.go_pipe_write = -1;
+        // Until it has run execve: its word size and modules are read next.
+        wait_for_exec(target_pid, 2000);
         // Brief grace period for execve + dynamic linker to map libraries
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
         int st = 0;
@@ -296,7 +298,8 @@ bool PerfEventSampler::run(const ProfilerSettings& settings,
 
     // Load initial modules & debug info via libdwfl + libdebuginfod
     SymbolResolver resolver;
-    if (!resolver.init_for_process(target_pid, settings, progress, log)) {
+    // Through a thread still running: a zombie leader has no maps to read.
+    if (!resolver.init_for_process(live_thread(target_pid) ? live_thread(target_pid) : target_pid, settings, progress, log)) {
         cleanup_child();
         progress.finished_sampling = true;
         return false;
@@ -450,7 +453,7 @@ bool PerfEventSampler::run(const ProfilerSettings& settings,
                     const StackFrame& top = frames[0];
                     if (top.sym_start != 0 && !out_profile.has_memory_block(top.sym_start)) {
                         std::vector<uint8_t> code_bytes;
-                        resolver.read_function_bytes(target_pid, top.sym_start, top.sym_size, code_bytes);
+                        resolver.read_function_bytes(static_cast<pid_t>(stid), top.sym_start, top.sym_size, code_bytes);
                         out_profile.add_memory_block(top.sym_start, top.function_name, top.module_name, std::move(code_bytes));
                     }
                     out_profile.record_callstack(stid, frames);
@@ -492,13 +495,29 @@ bool PerfEventSampler::run(const ProfilerSettings& settings,
         pfds.reserve(rings.size());
         for (auto& rb : rings) pfds.push_back(pollfd{ rb->fd, POLLIN, 0 });
         poll(pfds.data(), pfds.size(), 25);
+        // A thread whose event ended (it exited while sampling was paused, or
+        // its PERF_RECORD_EXIT was lost) hangs up its fd: drained and released
+        // like an exited one, or poll would return at once and spin.
+        for (size_t i = 0; i < pfds.size() && i < rings.size(); ++i) {
+            if (pfds[i].revents & (POLLHUP | POLLERR)) exited_tids.push_back(rings[i]->tid);
+        }
         drain_all();
 
         int64_t now = monotonic_ms();
         if (now - last_stat_poll >= 100) {
-            for (pid_t tid : list_process_threads(target_pid)) {
+            const std::vector<pid_t> live = list_process_threads(target_pid);
+            for (pid_t tid : live) {
                 attach_tid(tid, !currently_paused);
             }
+            // And a thread gone from /proc whose ring is still here, for the same reasons.
+            bool gone = false;
+            for (auto& rb : rings) {
+                if (std::find(live.begin(), live.end(), rb->tid) == live.end()) {
+                    exited_tids.push_back(rb->tid);
+                    gone = true;
+                }
+            }
+            if (gone) drain_all();
             snapshot_thread_times(target_pid, time_tracks);
             last_stat_poll = now;
         }

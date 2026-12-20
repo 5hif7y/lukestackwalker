@@ -2,13 +2,17 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <dirent.h>
 #include <fcntl.h>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <thread>
 #include <sys/ptrace.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
@@ -147,7 +151,9 @@ bool is_process_alive(pid_t pid) {
     auto rparen = line.rfind(')');
     if (rparen == std::string::npos || rparen + 2 >= line.size()) return false;
     char state = line[rparen + 2];
-    return state != 'Z' && state != 'X';
+    if (state != 'Z' && state != 'X') return true;
+    // A zombie leader whose other threads run on (pthread_exit of main): alive.
+    return live_thread(pid) != 0;
 }
 
 std::vector<MemoryMapEntry> read_process_maps(pid_t pid) {
@@ -187,6 +193,48 @@ int process_elf_class(pid_t pid) {
     if (machine == 3) return 32;  // EM_386
     if (machine == 62) return 64; // EM_X86_64, x32 included
     return 0;
+}
+
+pid_t live_thread(pid_t pid) {
+    const char leader = thread_state(pid, pid);
+    if (leader != 0 && leader != 'Z' && leader != 'X') return pid;
+    for (pid_t tid : list_process_threads(pid)) {
+        const char state = thread_state(pid, tid);
+        if (state != 0 && state != 'Z' && state != 'X') return tid;
+    }
+    return 0;
+}
+
+char thread_state(pid_t pid, pid_t tid) {
+    std::ifstream in("/proc/" + std::to_string(pid) + "/task/" + std::to_string(tid) + "/stat");
+    std::string line;
+    if (!std::getline(in, line)) return 0;
+    const size_t close = line.rfind(')'); // the name may hold spaces and parentheses
+    if (close == std::string::npos || close + 2 >= line.size()) return 0;
+    return line[close + 2];
+}
+
+pid_t thread_tracer(pid_t tid) {
+    std::ifstream in("/proc/" + std::to_string(tid) + "/status");
+    if (!in) return -1;
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.rfind("TracerPid:", 0) == 0) return static_cast<pid_t>(std::atoi(line.c_str() + 10));
+    }
+    return -1;
+}
+
+bool wait_for_exec(pid_t pid, int timeout_ms) {
+    std::error_code error;
+    const auto self = std::filesystem::read_symlink("/proc/self/exe", error);
+    const auto path = "/proc/" + std::to_string(pid) + "/exe";
+    for (int waited = 0; waited <= timeout_ms; waited += 5) {
+        const auto exe = std::filesystem::read_symlink(path, error);
+        if (error) return false;
+        if (exe != self) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return false;
 }
 
 bool read_remote_memory(pid_t pid, uint64_t addr, void* buf, size_t len, size_t* bytes_read) {
