@@ -25,6 +25,16 @@ The sampler tests need `perf_event_open` and `ptrace`; where the system forbids 
 (`/proc/sys/kernel/perf_event_paranoid`, `yama/ptrace_scope`), they report it and are skipped.
 `packaging/arch/PKGBUILD` builds the package.
 
+### 32 bits
+
+On a 64-bit system it profiles 32-bit (i386) programs too: it reads the word size of the
+program and unwinds and disassembles it as such. The tests sample an i386 target when the
+compiler builds one with `-m32` (no 32-bit libraries needed).
+
+It also builds for a 32-bit system (Arch Linux 32 and the like, `i686` in the PKGBUILD).
+`tests/check_i386.sh build` compiles every source for i386 from a 64-bit system; running it on
+a 32-bit one is not tested yet.
+
 ## Use
 
 ```bash
