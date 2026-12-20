@@ -118,6 +118,26 @@ if(LUKESW_BUILD_TESTS)
         target_compile_definitions(test_linux_samplers PRIVATE
             TEST_TARGET_BIN="$<TARGET_FILE:test_sampler_target>"
         )
+        # An i386 target, when the C compiler builds one: -m32 without a C
+        # library, so no 32-bit libraries are needed. Without it the test says
+        # so and samples only the 64-bit target.
+        set(target32 ${CMAKE_CURRENT_BINARY_DIR}/test_sampler_target32)
+        set(target32_source ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_sampler_target32.c)
+        set(target32_flags -m32 -nostdlib -static -no-pie -fno-pie -ffreestanding -fno-stack-protector
+                           -fasynchronous-unwind-tables -g -O1)
+        execute_process(COMMAND ${CMAKE_C_COMPILER} ${target32_flags} -o ${CMAKE_CURRENT_BINARY_DIR}/m32-probe ${target32_source}
+                        RESULT_VARIABLE m32_failed OUTPUT_QUIET ERROR_QUIET)
+        if(m32_failed)
+            message(STATUS "The C compiler builds no i386 program (-m32): the samplers are tested on 64-bit targets only")
+            set(target32 "")
+        else()
+            add_custom_command(OUTPUT ${target32}
+                               COMMAND ${CMAKE_C_COMPILER} ${target32_flags} -o ${target32} ${target32_source}
+                               DEPENDS ${target32_source} VERBATIM)
+            add_custom_target(build_test_sampler_target32 ALL DEPENDS ${target32})
+            add_dependencies(test_linux_samplers build_test_sampler_target32)
+        endif()
+        target_compile_definitions(test_linux_samplers PRIVATE TEST_TARGET32_BIN="${target32}")
         add_test(NAME test_linux_samplers COMMAND test_linux_samplers)
         # Without perf or ptrace permissions (a clean chroot) the test says why and skips.
         set_tests_properties(test_linux_samplers PROPERTIES SKIP_RETURN_CODE 77)

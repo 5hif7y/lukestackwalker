@@ -50,13 +50,43 @@ void snapshot_thread_times(pid_t pid, std::map<pid_t, ThreadTimeTrack>& tracks) 
 // thread is stopped, so deeper engine stacks still unwind to their roots.
 constexpr int kStackCopyBytes = 32 * 1024; // when the settings leave it to the backend
 
-// user_regs_struct -> System V AMD64 DWARF register numbers (0..15, 16 = RIP).
-void x86_64_dwarf_regs(const user_regs_struct& r, uint64_t out[17]) {
+// The registers PTRACE_GETREGS gave, in the DWARF numbering of the target's ABI.
+// A 64-bit kernel gives the 64-bit layout for an i386 thread too, its registers
+// in the low halves.
+UnwindRegs unwind_regs_from_ptrace(const user_regs_struct& r, bool target_is_32) {
+    UnwindRegs out;
+#if defined(__x86_64__)
+    if (target_is_32) {
+        const uint64_t regs[9] = { r.rax, r.rcx, r.rdx, r.rbx, r.rsp, r.rbp, r.rsi, r.rdi, r.rip };
+        for (int i = 0; i < 9; ++i) out.dwarf[i] = regs[i] & 0xffffffffu;
+        out.count = 9;
+        out.pc = r.rip & 0xffffffffu;
+        out.sp = r.rsp & 0xffffffffu;
+        return out;
+    }
     const uint64_t regs[17] = {
         r.rax, r.rdx, r.rcx, r.rbx, r.rsi, r.rdi, r.rbp, r.rsp,
         r.r8, r.r9, r.r10, r.r11, r.r12, r.r13, r.r14, r.r15, r.rip,
     };
-    std::memcpy(out, regs, sizeof(regs));
+    std::memcpy(out.dwarf, regs, sizeof(regs));
+    out.count = 17;
+    out.pc = r.rip;
+    out.sp = r.rsp;
+#elif defined(__i386__)
+    (void)target_is_32; // every program of a 32-bit system is
+    const uint32_t regs[9] = {
+        static_cast<uint32_t>(r.eax), static_cast<uint32_t>(r.ecx), static_cast<uint32_t>(r.edx),
+        static_cast<uint32_t>(r.ebx), static_cast<uint32_t>(r.esp), static_cast<uint32_t>(r.ebp),
+        static_cast<uint32_t>(r.esi), static_cast<uint32_t>(r.edi), static_cast<uint32_t>(r.eip),
+    };
+    for (int i = 0; i < 9; ++i) out.dwarf[i] = regs[i];
+    out.count = 9;
+    out.pc = regs[8];
+    out.sp = regs[4];
+#else
+#error "the ptrace backend reads x86 registers"
+#endif
+    return out;
 }
 
 // Wait with a short bounded spin/sleep for a ptrace-stopped TID to report status.
@@ -283,6 +313,8 @@ bool PtraceSampler::run(const ProfilerSettings& settings,
         cleanup_all();
         return false;
     }
+    // The code views decode the instructions of an i386 target as 32-bit code.
+    out_profile.samples_are_from_x86 = resolver.target_is_32();
 
     auto seize_tid = [&](pid_t tid) -> bool {
         if (seized_tids.count(tid)) return true;
@@ -412,11 +444,13 @@ bool PtraceSampler::run(const ProfilerSettings& settings,
             if (const pid_t born = cloned_thread(tid, st)) seized_tids.insert(born);
 
             // Copy only what the unwinder reads, then resume the thread at once.
-            user_regs_struct regs{};
-            const bool have_regs = ptrace(PTRACE_GETREGS, tid, 0, &regs) == 0;
+            user_regs_struct raw_regs{};
+            const bool have_regs = ptrace(PTRACE_GETREGS, tid, 0, &raw_regs) == 0;
+            UnwindRegs regs;
             size_t stack_bytes = 0;
             if (have_regs) {
-                read_remote_memory(target_pid, regs.rsp, stack_copy.data(), stack_copy.size(), &stack_bytes);
+                regs = unwind_regs_from_ptrace(raw_regs, resolver.target_is_32());
+                read_remote_memory(target_pid, regs.sp, stack_copy.data(), stack_copy.size(), &stack_bytes);
             }
 
             const int fwd_sig = signal_to_forward_on_resume(st);
@@ -430,10 +464,8 @@ bool PtraceSampler::run(const ProfilerSettings& settings,
             stopped_us_max = std::max(stopped_us_max, stopped_us);
 
             if (!have_regs) continue;
-            uint64_t dwarf_regs[17];
-            x86_64_dwarf_regs(regs, dwarf_regs);
-            const std::vector<uint64_t> pcs = resolver.unwind_x86_64_dwarf(
-                target_pid, tid, dwarf_regs, stack_copy.data(), stack_bytes, settings.sample_depth);
+            const std::vector<uint64_t> pcs = resolver.unwind(
+                target_pid, tid, regs, stack_copy.data(), stack_bytes, settings.sample_depth);
             if (pcs.empty()) continue;
 
             std::vector<StackFrame> frames;

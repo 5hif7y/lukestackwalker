@@ -11,6 +11,20 @@
 
 namespace lukesw {
 
+// The registers an unwind starts from, in the DWARF numbering of the ABI of the
+// target: x86-64 (rax rdx rcx rbx rsi rdi rbp rsp r8-r15, 16 = rip: 17 of them)
+// or i386 (eax ecx edx ebx esp ebp esi edi, 8 = eip: 9 of them).
+struct UnwindRegs {
+    uint64_t dwarf[17]{};
+    int count = 0;   // 17 or 9; 0: none
+    uint64_t pc = 0;
+    uint64_t sp = 0; // where the copy of the stack begins
+};
+
+// From the registers perf_event_open copied: in the order of the bits of mask,
+// for a thread of the ABI regs_abi says (PERF_SAMPLE_REGS_ABI_64 or _32).
+UnwindRegs unwind_regs_from_perf(const uint64_t* perf_regs, uint64_t mask, uint64_t regs_abi);
+
 class SymbolResolver {
 public:
     SymbolResolver();
@@ -31,33 +45,25 @@ public:
 
     bool read_function_bytes(pid_t pid, uint64_t func_start, uint64_t func_size, std::vector<uint8_t>& out);
 
-    // Offline DWARF CFI unwinding from perf_event_open user regs + stack snapshot (x86_64).
-    std::vector<uint64_t> unwind_x86_64_snapshot(pid_t pid,
-                                                 pid_t tid,
-                                                 const uint64_t* perf_regs,
-                                                 uint64_t regs_mask,
-                                                 const uint8_t* stack_data,
-                                                 size_t stack_size,
-                                                 int max_depth);
+    // Whether the target is a 32-bit (i386) program, read by init_for_process.
+    bool target_is_32() const noexcept { return target_is_32_; }
 
-    // Same offline unwind from registers already in System V AMD64 DWARF order
-    // (0..15 general purpose, 16 = RIP) and a copy of the stack from RSP up.
-    // Used by the ptrace backend, which resumes the thread before unwinding.
-    std::vector<uint64_t> unwind_x86_64_dwarf(pid_t pid,
-                                              pid_t tid,
-                                              const uint64_t dwarf_regs[17],
-                                              const uint8_t* stack_data,
-                                              size_t stack_size,
-                                              int max_depth);
+    // Offline DWARF CFI unwinding from registers and a copy of the stack from
+    // regs.sp up, taken while the thread was stopped: perf_event_open takes
+    // them in the kernel, the ptrace backend before it resumes the thread.
+    std::vector<uint64_t> unwind(pid_t pid,
+                                 pid_t tid,
+                                 const UnwindRegs& regs,
+                                 const uint8_t* stack_data,
+                                 size_t stack_size,
+                                 int max_depth);
 
     Dwfl* raw_dwfl() const noexcept { return dwfl_; }
     static std::string demangle(const char* name);
 
     struct SnapshotCtx {
         pid_t tid = 0;
-        uint64_t dwarf_regs[17]{};
-        uint64_t rip = 0;
-        uint64_t rsp = 0;
+        UnwindRegs regs;
         const uint8_t* stack_data = nullptr;
         size_t stack_size = 0;
     };
@@ -72,6 +78,7 @@ private:
     std::unordered_map<uint64_t, StackFrame> addr_cache_;
     std::unordered_map<std::string, std::string> demangle_cache_;
     bool stop_outside_modules_ = true;
+    bool target_is_32_ = false;
 };
 
 } // namespace lukesw

@@ -9,14 +9,12 @@
 #include <elfutils/libdw.h>
 #include <filesystem>
 #include <gelf.h>
+#include <linux/perf_event.h>
 
 namespace lukesw {
 
-namespace {
-// Map x86-64 perf_event_x86_regs -> System V AMD64 DWARF register numbers (0..16)
-void unpack_x86_64_perf_regs(const uint64_t* perf_regs, uint64_t mask,
-                             uint64_t dwarf_regs[17], uint64_t& out_rip, uint64_t& out_rsp) {
-    std::memset(dwarf_regs, 0, sizeof(uint64_t) * 17);
+UnwindRegs unwind_regs_from_perf(const uint64_t* perf_regs, uint64_t mask, uint64_t regs_abi) {
+    UnwindRegs out;
     uint64_t raw[PERF_REG_X86_64_MAX]{};
     int idx = 0;
     for (int bit = 0; bit < PERF_REG_X86_64_MAX; ++bit) {
@@ -24,26 +22,29 @@ void unpack_x86_64_perf_regs(const uint64_t* perf_regs, uint64_t mask,
             raw[bit] = perf_regs[idx++];
         }
     }
-    dwarf_regs[0]  = raw[PERF_REG_X86_AX];
-    dwarf_regs[1]  = raw[PERF_REG_X86_DX];
-    dwarf_regs[2]  = raw[PERF_REG_X86_CX];
-    dwarf_regs[3]  = raw[PERF_REG_X86_BX];
-    dwarf_regs[4]  = raw[PERF_REG_X86_SI];
-    dwarf_regs[5]  = raw[PERF_REG_X86_DI];
-    dwarf_regs[6]  = raw[PERF_REG_X86_BP];
-    dwarf_regs[7]  = raw[PERF_REG_X86_SP];
-    dwarf_regs[8]  = raw[PERF_REG_X86_R8];
-    dwarf_regs[9]  = raw[PERF_REG_X86_R9];
-    dwarf_regs[10] = raw[PERF_REG_X86_R10];
-    dwarf_regs[11] = raw[PERF_REG_X86_R11];
-    dwarf_regs[12] = raw[PERF_REG_X86_R12];
-    dwarf_regs[13] = raw[PERF_REG_X86_R13];
-    dwarf_regs[14] = raw[PERF_REG_X86_R14];
-    dwarf_regs[15] = raw[PERF_REG_X86_R15];
-    dwarf_regs[16] = raw[PERF_REG_X86_IP];
-    out_rip = raw[PERF_REG_X86_IP];
-    out_rsp = raw[PERF_REG_X86_SP];
+    out.pc = raw[PERF_REG_X86_IP];
+    out.sp = raw[PERF_REG_X86_SP];
+    if (regs_abi == PERF_SAMPLE_REGS_ABI_32) {
+        const int order[9] = { PERF_REG_X86_AX, PERF_REG_X86_CX, PERF_REG_X86_DX, PERF_REG_X86_BX,
+                               PERF_REG_X86_SP, PERF_REG_X86_BP, PERF_REG_X86_SI, PERF_REG_X86_DI,
+                               PERF_REG_X86_IP };
+        for (int i = 0; i < 9; ++i) out.dwarf[i] = raw[order[i]] & 0xffffffffu;
+        out.count = 9;
+        out.pc &= 0xffffffffu;
+        out.sp &= 0xffffffffu;
+        return out;
+    }
+    const int order[17] = { PERF_REG_X86_AX, PERF_REG_X86_DX, PERF_REG_X86_CX, PERF_REG_X86_BX,
+                            PERF_REG_X86_SI, PERF_REG_X86_DI, PERF_REG_X86_BP, PERF_REG_X86_SP,
+                            PERF_REG_X86_R8, PERF_REG_X86_R9, PERF_REG_X86_R10, PERF_REG_X86_R11,
+                            PERF_REG_X86_R12, PERF_REG_X86_R13, PERF_REG_X86_R14, PERF_REG_X86_R15,
+                            PERF_REG_X86_IP };
+    for (int i = 0; i < 17; ++i) out.dwarf[i] = raw[order[i]];
+    out.count = 17;
+    return out;
 }
+
+namespace {
 
 pid_t snap_next_thread(Dwfl*, void* dwfl_arg, void** thread_argp) {
     auto* ctx = static_cast<SymbolResolver::SnapshotCtx*>(dwfl_arg);
@@ -60,17 +61,21 @@ bool snap_get_thread(Dwfl*, pid_t, void* dwfl_arg, void** thread_argp) {
 bool snap_memory_read(Dwfl*, Dwarf_Addr addr, Dwarf_Word* result, void* dwfl_arg) {
     auto* ctx = static_cast<SymbolResolver::SnapshotCtx*>(dwfl_arg);
     if (!ctx->stack_data || ctx->stack_size == 0) return false;
-    if (addr < ctx->rsp) return false;
-    uint64_t off = addr - ctx->rsp;
-    if (off + sizeof(Dwarf_Word) > ctx->stack_size) return false;
-    std::memcpy(result, ctx->stack_data + off, sizeof(Dwarf_Word));
+    if (addr < ctx->regs.sp) return false;
+    // A word of the target: 4 bytes in an i386 program, zero-extended.
+    const size_t word = ctx->regs.count == 9 ? 4 : 8;
+    uint64_t off = addr - ctx->regs.sp;
+    if (off + word > ctx->stack_size) return false;
+    uint64_t value = 0;
+    std::memcpy(&value, ctx->stack_data + off, word);
+    *result = static_cast<Dwarf_Word>(value);
     return true;
 }
 
 bool snap_set_initial_regs(Dwfl_Thread* thread, void* thread_arg) {
     auto* ctx = static_cast<SymbolResolver::SnapshotCtx*>(thread_arg);
-    if (!dwfl_thread_state_registers(thread, 0, 17, ctx->dwarf_regs)) return false;
-    dwfl_thread_state_register_pc(thread, ctx->rip);
+    if (!dwfl_thread_state_registers(thread, 0, static_cast<unsigned>(ctx->regs.count), ctx->regs.dwarf)) return false;
+    dwfl_thread_state_register_pc(thread, ctx->regs.pc);
     return true;
 }
 
@@ -187,6 +192,7 @@ bool SymbolResolver::init_for_process(pid_t pid,
     }
     snapshot_attached_ = false;
     addr_cache_.clear();
+    target_is_32_ = process_elf_class(pid) == 32;
     stop_outside_modules_ = settings.stop_at_pc_outside_modules;
 
     // Build colon-separated debuginfo search path for libdwfl
@@ -335,40 +341,24 @@ bool SymbolResolver::read_function_bytes(pid_t pid, uint64_t func_start, uint64_
     return false;
 }
 
-std::vector<uint64_t> SymbolResolver::unwind_x86_64_snapshot(pid_t pid,
-                                                             pid_t tid,
-                                                             const uint64_t* perf_regs,
-                                                             uint64_t regs_mask,
-                                                             const uint8_t* stack_data,
-                                                             size_t stack_size,
-                                                             int max_depth) {
-    if (!perf_regs) return {};
-    uint64_t dwarf_regs[17];
-    uint64_t rip = 0, rsp = 0;
-    unpack_x86_64_perf_regs(perf_regs, regs_mask, dwarf_regs, rip, rsp);
-    return unwind_x86_64_dwarf(pid, tid, dwarf_regs, stack_data, stack_size, max_depth);
-}
-
-std::vector<uint64_t> SymbolResolver::unwind_x86_64_dwarf(pid_t pid,
-                                                          pid_t tid,
-                                                          const uint64_t dwarf_regs[17],
-                                                          const uint8_t* stack_data,
-                                                          size_t stack_size,
-                                                          int max_depth) {
+std::vector<uint64_t> SymbolResolver::unwind(pid_t pid,
+                                             pid_t tid,
+                                             const UnwindRegs& regs,
+                                             const uint8_t* stack_data,
+                                             size_t stack_size,
+                                             int max_depth) {
     std::vector<uint64_t> pcs;
-    if (!dwfl_ || !dwarf_regs) return pcs;
+    if (!dwfl_ || regs.count == 0) return pcs;
 
     snapshot_ctx_.tid = tid;
-    std::memcpy(snapshot_ctx_.dwarf_regs, dwarf_regs, sizeof(snapshot_ctx_.dwarf_regs));
-    snapshot_ctx_.rip = dwarf_regs[16];
-    snapshot_ctx_.rsp = dwarf_regs[7];
+    snapshot_ctx_.regs = regs;
     snapshot_ctx_.stack_data = stack_data;
     snapshot_ctx_.stack_size = stack_size;
 
     if (!snapshot_attached_) {
         if (!dwfl_attach_state(dwfl_, nullptr, pid, &kSnapshotCallbacks, &snapshot_ctx_)) {
-            // Fallback: return at least top-of-stack RIP
-            if (snapshot_ctx_.rip != 0) pcs.push_back(snapshot_ctx_.rip);
+            // Fallback: return at least the pc of the top of the stack
+            if (snapshot_ctx_.regs.pc != 0) pcs.push_back(snapshot_ctx_.regs.pc);
             return pcs;
         }
         snapshot_attached_ = true;
@@ -376,8 +366,8 @@ std::vector<uint64_t> SymbolResolver::unwind_x86_64_dwarf(pid_t pid,
 
     FrameCollectCtx fc{ &pcs, max_depth };
     dwfl_getthread_frames(dwfl_, tid, collect_frame_cb, &fc);
-    if (pcs.empty() && snapshot_ctx_.rip != 0) {
-        pcs.push_back(snapshot_ctx_.rip);
+    if (pcs.empty() && snapshot_ctx_.regs.pc != 0) {
+        pcs.push_back(snapshot_ctx_.regs.pc);
     }
     return pcs;
 }

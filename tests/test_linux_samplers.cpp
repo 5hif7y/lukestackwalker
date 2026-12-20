@@ -34,10 +34,23 @@ static const char* sampling_forbidden() {
 static int checks = 0, failures = 0;
 #define CHECK(cond, msg) do { checks++; if (!(cond)) { failures++; std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, (msg)); } } while (0)
 
-static void run_backend_suite(lukesw::SamplingBackend kind, const char* tag, int freq_hz, uint64_t min_samples, int stack_bytes = 0) {
+// What a suite samples: the multi-threaded 64-bit target, or the i386 one.
+struct Target {
+    const char* executable;
+    const char* alpha;  // burns the CPU
+    const char* beta;   // calls alpha
+    const char* source; // of alpha
+    bool is_32;
+    size_t threads;     // that burn
+};
+static const Target kTarget64{ TEST_TARGET_BIN, "burn_alpha", "burn_beta", "test_sampler_target.cpp", false, 2 };
+static const Target kTarget32{ TEST_TARGET32_BIN, "burn32_alpha", "burn32_beta", "test_sampler_target32.c", true, 1 };
+
+static void run_backend_suite(lukesw::SamplingBackend kind, const char* tag, int freq_hz, uint64_t min_samples,
+                              int stack_bytes = 0, const Target& target = kTarget64) {
     lukesw::ProfilerSettings ps;
     ps.attach_to_process = false;
-    ps.executable = TEST_TARGET_BIN;
+    ps.executable = target.executable;
     ps.sampling_start_delay = 0;
     ps.sampling_time = 1;
     ps.sample_freq_hz = freq_hz;
@@ -61,7 +74,8 @@ static void run_backend_suite(lukesw::SamplingBackend kind, const char* tag, int
     const uint64_t lost = prog.lost_samples.load();
     CHECK(lost * 100 <= (taken + lost) * 2, (std::string(tag) + ": lost at most 2% of samples (" +
                                              std::to_string(lost) + " of " + std::to_string(taken + lost) + ")").c_str());
-    CHECK(profile.thread_samples.size() >= 2, (std::string(tag) + ": captured samples across >= 2 threads").c_str());
+    CHECK(profile.thread_samples.size() >= target.threads, (std::string(tag) + ": captured samples across the threads that burn").c_str());
+    CHECK(profile.samples_are_from_x86 == target.is_32, (std::string(tag) + ": knows the word size of the target").c_str());
 
     // Select all threads for unified inspection
     for (auto& [tid, _] : profile.thread_samples) profile.select_thread(tid, true);
@@ -71,7 +85,7 @@ static void run_backend_suite(lukesw::SamplingBackend kind, const char* tag, int
     lukesw::FunctionSample* alpha_fs = nullptr;
     if (profile.displayed) {
         for (auto* fs : profile.displayed->sorted_function_samples) {
-            if (fs->function_name.find("burn_alpha") != std::string::npos) {
+            if (fs->function_name.find(target.alpha) != std::string::npos) {
                 alpha_fs = fs;
                 break;
             }
@@ -79,14 +93,14 @@ static void run_backend_suite(lukesw::SamplingBackend kind, const char* tag, int
     }
     CHECK(alpha_fs != nullptr, (std::string(tag) + ": burn_alpha resolved via libdwfl + __cxa_demangle").c_str());
     if (alpha_fs) {
-        CHECK(alpha_fs->file_name.find("test_sampler_target.cpp") != std::string::npos,
+        CHECK(alpha_fs->file_name.find(target.source) != std::string::npos,
               (std::string(tag) + ": burn_alpha DWARF source filename resolved").c_str());
         CHECK(alpha_fs->min_line > 0 && alpha_fs->max_line >= alpha_fs->min_line,
               (std::string(tag) + ": burn_alpha DWARF line numbers resolved").c_str());
 
         bool saw_beta_caller = false;
         for (const auto& c : alpha_fs->callgraph) {
-            if (c.function_sample && c.function_sample->function_name.find("burn_beta") != std::string::npos) {
+            if (c.function_sample && c.function_sample->function_name.find(target.beta) != std::string::npos) {
                 saw_beta_caller = true;
             }
         }
@@ -159,6 +173,12 @@ int main() {
     // The largest copy perf takes: the ring grows with it and still keeps every sample.
     run_backend_suite(lukesw::SamplingBackend::PerfEvent, "perf_event_open@64KiB", 999, 50, lukesw::ProfilerSettings::STACK_COPY_MAX);
     run_backend_suite(lukesw::SamplingBackend::Ptrace, "ptrace+libdwfl", 250, 30);
+    if (*TEST_TARGET32_BIN) {
+        run_backend_suite(lukesw::SamplingBackend::PerfEvent, "perf_event_open i386", 999, 50, 0, kTarget32);
+        run_backend_suite(lukesw::SamplingBackend::Ptrace, "ptrace+libdwfl i386", 250, 30, 0, kTarget32);
+    } else {
+        std::printf("i386 target not built (no -m32 in the C compiler): its suites are skipped\n");
+    }
     run_short_threads(lukesw::SamplingBackend::PerfEvent, "perf_event_open short threads");
     run_short_threads(lukesw::SamplingBackend::Ptrace, "ptrace short threads");
 

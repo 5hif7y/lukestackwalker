@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <asm/perf_regs.h>
 #include <atomic>
+#include <bit>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
@@ -28,15 +29,21 @@ int sys_perf_event_open(perf_event_attr* attr, pid_t pid, int cpu, int group_fd,
     return static_cast<int>(syscall(__NR_perf_event_open, attr, pid, cpu, group_fd, flags));
 }
 
-constexpr uint64_t kX86_64RegsMask =
+// The registers the unwinder starts from. A 32-bit kernel has no r8-r15 and
+// refuses the mask that asks for them; a 64-bit one gives them as 0 for an i386
+// thread, whose sample says so in its ABI.
+constexpr uint64_t kRegsMask =
     (1ULL << PERF_REG_X86_AX)  | (1ULL << PERF_REG_X86_BX)  | (1ULL << PERF_REG_X86_CX)  |
     (1ULL << PERF_REG_X86_DX)  | (1ULL << PERF_REG_X86_SI)  | (1ULL << PERF_REG_X86_DI)  |
-    (1ULL << PERF_REG_X86_BP)  | (1ULL << PERF_REG_X86_SP)  | (1ULL << PERF_REG_X86_IP)  |
-    (1ULL << PERF_REG_X86_R8)  | (1ULL << PERF_REG_X86_R9)  | (1ULL << PERF_REG_X86_R10) |
+    (1ULL << PERF_REG_X86_BP)  | (1ULL << PERF_REG_X86_SP)  | (1ULL << PERF_REG_X86_IP)
+#if defined(__x86_64__)
+    | (1ULL << PERF_REG_X86_R8)  | (1ULL << PERF_REG_X86_R9)  | (1ULL << PERF_REG_X86_R10) |
     (1ULL << PERF_REG_X86_R11) | (1ULL << PERF_REG_X86_R12) | (1ULL << PERF_REG_X86_R13) |
-    (1ULL << PERF_REG_X86_R14) | (1ULL << PERF_REG_X86_R15);
+    (1ULL << PERF_REG_X86_R14) | (1ULL << PERF_REG_X86_R15)
+#endif
+    ;
 
-constexpr int kNumMaskRegs = 17;
+constexpr int kNumMaskRegs = std::popcount(kRegsMask);
 constexpr int kStackSampleBytes = 8192; // when the settings leave it to the backend
 // A ring holds kRingSamples samples per thread, enough for one 25 ms poll interval at up
 // to ~2.4 kHz: 128 pages (512 KiB with 4 KiB pages) for samples of ~8.3 KiB (stack copy +
@@ -184,7 +191,7 @@ bool PerfEventSampler::run(const ProfilerSettings& settings,
     attr.sample_freq = static_cast<uint64_t>(std::clamp(settings.sample_freq_hz, 50, 10000));
     attr.sample_type = PERF_SAMPLE_IP | PERF_SAMPLE_TID | PERF_SAMPLE_TIME |
                        PERF_SAMPLE_REGS_USER | PERF_SAMPLE_STACK_USER;
-    attr.sample_regs_user = kX86_64RegsMask;
+    attr.sample_regs_user = kRegsMask;
     const int stack_bytes = settings.stack_copy_or(kStackSampleBytes);
     const size_t ring_pages = ring_data_pages(static_cast<size_t>(stack_bytes));
     // Two samples at least: a smaller ring loses every sample of its thread.
@@ -294,6 +301,8 @@ bool PerfEventSampler::run(const ProfilerSettings& settings,
         progress.finished_sampling = true;
         return false;
     }
+    // The code views decode the instructions of an i386 target as 32-bit code.
+    out_profile.samples_are_from_x86 = resolver.target_is_32();
     if (progress.finished_sampling.load()) {
         cleanup_child();
         return false;
@@ -416,9 +425,9 @@ bool PerfEventSampler::run(const ProfilerSettings& settings,
 
                 std::vector<uint64_t> pcs;
                 if (regs_ptr && stack_ptr && stack_dyn_size > 0) {
-                    pcs = resolver.unwind_x86_64_snapshot(
+                    pcs = resolver.unwind(
                         target_pid, static_cast<pid_t>(stid),
-                        regs_ptr, kX86_64RegsMask, stack_ptr, stack_dyn_size,
+                        unwind_regs_from_perf(regs_ptr, kRegsMask, regs_abi), stack_ptr, stack_dyn_size,
                         settings.sample_depth);
                 } else if (ip != 0) {
                     pcs.push_back(ip);

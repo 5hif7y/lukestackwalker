@@ -23,6 +23,9 @@ struct MemoryMapEntry {
 std::vector<pid_t> list_process_threads(pid_t pid);
 bool read_thread_times(pid_t pid, pid_t tid, ThreadTimes& out);
 bool is_process_alive(pid_t pid);
+// The word size of the program pid runs, from the ELF header of /proc/<pid>/exe:
+// 32 (i386) or 64 (x86-64); 0 when it cannot be read.
+int process_elf_class(pid_t pid);
 std::vector<MemoryMapEntry> read_process_maps(pid_t pid);
 bool read_remote_memory(pid_t pid, uint64_t addr, void* buf, size_t len, size_t* bytes_read = nullptr);
 int64_t monotonic_ms();

@@ -176,6 +176,14 @@ std::vector<MemoryMapEntry> read_process_maps(pid_t pid) {
     return out;
 }
 
+int process_elf_class(pid_t pid) {
+    std::ifstream exe("/proc/" + std::to_string(pid) + "/exe", std::ios::binary);
+    unsigned char ident[5]{};
+    if (!exe.read(reinterpret_cast<char*>(ident), sizeof(ident))) return 0;
+    if (ident[0] != 0x7f || ident[1] != 'E' || ident[2] != 'L' || ident[3] != 'F') return 0;
+    return ident[4] == 1 ? 32 : ident[4] == 2 ? 64 : 0; // EI_CLASS: ELFCLASS32, ELFCLASS64
+}
+
 bool read_remote_memory(pid_t pid, uint64_t addr, void* buf, size_t len, size_t* bytes_read) {
     if (bytes_read) *bytes_read = 0;
     if (len == 0) return true;
@@ -192,7 +200,7 @@ bool read_remote_memory(pid_t pid, uint64_t addr, void* buf, size_t len, size_t*
     while (left > 0 && count < kMaxRemoteIov) {
         size_t chunk = std::min(left, page - static_cast<size_t>(at % page));
         if (count == kMaxRemoteIov - 1) chunk = left; // the rest in the last one
-        remote[count++] = iovec{ reinterpret_cast<void*>(at), chunk };
+        remote[count++] = iovec{ reinterpret_cast<void*>(static_cast<uintptr_t>(at)), chunk };
         at += chunk;
         left -= chunk;
     }
