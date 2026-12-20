@@ -6,6 +6,7 @@
 #include "core/sample_data.hpp"
 #include <cstdio>
 #include <fstream>
+#include <iterator>
 #include <filesystem>
 
 static int checks = 0, failures = 0;
@@ -41,6 +42,24 @@ int main() {
     lukesw::ProfilerSettings ps2;
     CHECK(ps2.load(lsp_path), "load .lsp");
     CHECK(ps == ps2, "loaded ProfilerSettings equals saved");
+    // A damaged number in a .lsp fails the load without an exception and keeps the settings.
+    {
+        std::ifstream whole(lsp_path);
+        std::string text((std::istreambuf_iterator<char>(whole)), std::istreambuf_iterator<char>());
+        const size_t at = text.find("sampledepth");
+        const size_t eol = text.find('\n', at);
+        const auto bad_path = std::filesystem::temp_directory_path() / "lukesw_test_bad.lsp";
+        std::ofstream(bad_path) << text.substr(0, at) << "sampledepth=many" << text.substr(eol);
+        lukesw::ProfilerSettings kept = ps2;
+        bool loaded = true;
+        try {
+            loaded = kept.load(bad_path);
+        } catch (...) {
+            CHECK(false, "a damaged .lsp throws");
+        }
+        CHECK(at != std::string::npos && !loaded && kept == ps2, "a damaged .lsp fails and keeps the settings");
+        std::filesystem::remove(bad_path);
+    }
     CHECK(ps2.stack_copy_bytes == 24576 && ps2.stack_copy_or(8192) == 24576 && lukesw::ProfilerSettings{}.stack_copy_or(8192) == 8192, "stack copy bytes saved and defaulted");
     CHECK(ps2.do_abbreviations("void foo(std::__cxx11::basic_string<char>)") == "void foo(std::string)",
           "symbol abbreviations applied");
@@ -101,6 +120,24 @@ int main() {
     CHECK(pd2.load_lsd(lsd_path), "load .lsd");
     CHECK(pd2.thread_samples.size() == 2, "2 threads reloaded from .lsd");
     CHECK(pd2.target_process_memory.size() == 1, "memory dump reloaded from .lsd");
+
+    // A damaged .lsd fails to load and leaves the profile loaded before it as it was.
+    {
+        std::ifstream whole(lsd_path);
+        std::string text((std::istreambuf_iterator<char>(whole)), std::istreambuf_iterator<char>());
+        const auto cut_path = std::filesystem::temp_directory_path() / "lukesw_test_cut.lsd";
+        std::ofstream(cut_path) << text.substr(0, text.size() / 2);
+        CHECK(!pd2.load_lsd(cut_path), "half a .lsd does not load");
+        CHECK(pd2.thread_samples.size() == 2 && pd2.displayed != nullptr, "the profile before it is kept");
+        std::string negative = text;
+        const size_t lines_at = negative.find("Lines ");
+        if (lines_at != std::string::npos) negative.replace(lines_at, 6, "Lines -");
+        std::ofstream(cut_path) << negative;
+        CHECK(lines_at != std::string::npos && !pd2.load_lsd(cut_path), "a negative count does not load");
+        std::ofstream(cut_path) << "Luke_Stackwalker_Data_(LSD)_file_version 99\n";
+        CHECK(!pd2.load_lsd(cut_path), "a version from the future does not load");
+        std::filesystem::remove(cut_path);
+    }
     std::filesystem::remove(lsd_path);
 
     // 3b. Two functions of one name in two modules stay two, through .lsd v4,

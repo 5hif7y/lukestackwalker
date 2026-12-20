@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
+#include <stdexcept>
 
 namespace lukesw {
 
@@ -88,6 +89,19 @@ bool ProfilerSettings::save_as(const std::filesystem::path& path) {
 }
 
 bool ProfilerSettings::load(const std::filesystem::path& path) {
+    // A copy reads the file: the numbers are parsed with std::stoi, which
+    // throws on a damaged value, and a failure half way keeps nothing of it.
+    ProfilerSettings loaded = *this;
+    try {
+        if (!loaded.read(path)) return false;
+    } catch (const std::exception&) {
+        return false;
+    }
+    *this = std::move(loaded);
+    return true;
+}
+
+bool ProfilerSettings::read(const std::filesystem::path& path) {
     std::ifstream f(path);
     if (!f) return false;
 

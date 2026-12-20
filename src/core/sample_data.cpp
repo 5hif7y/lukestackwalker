@@ -425,6 +425,20 @@ bool ProfileData::save_lsd(const std::filesystem::path& path) {
 }
 
 bool ProfileData::load_lsd(const std::filesystem::path& path) {
+    // Into a profile of its own: the views point into this one, and a file
+    // that fails half way must not leave them pointing at freed data.
+    ProfileData loaded;
+    if (!loaded.read_lsd(path)) return false;
+    *this = std::move(loaded);
+    produce_display_data();
+    return true;
+}
+
+// The largest count a file may give: a damaged count fails the load instead
+// of asking for memory it cannot have.
+static bool count_ok(int n) { return n >= 0 && n <= 100000000; }
+
+bool ProfileData::read_lsd(const std::filesystem::path& path) {
     clear();
     std::ifstream in(path);
     if (!in) return false;
@@ -432,6 +446,7 @@ bool ProfileData::load_lsd(const std::filesystem::path& path) {
     if (!expect_word(in, "Luke_Stackwalker_Data_(LSD)_file_version")) return false;
     int file_ver = 0;
     if (!(in >> file_ver)) return false;
+    if (file_ver < 1 || file_ver > LSD_FILEVERSION) return false;
 
     if (file_ver > 2) {
         if (!expect_word(in, "Samples_are_from_X86")) return false;
@@ -442,7 +457,7 @@ bool ProfileData::load_lsd(const std::filesystem::path& path) {
 
     if (!expect_word(in, "Threads")) return false;
     int n_threads = 0;
-    if (!(in >> n_threads)) return false;
+    if (!(in >> n_threads) || !count_ok(n_threads)) return false;
 
     for (int t = 0; t < n_threads; ++t) {
         if (!expect_word(in, "Thread_ID")) return false;
@@ -455,7 +470,7 @@ bool ProfileData::load_lsd(const std::filesystem::path& path) {
 
         if (!expect_word(in, "Function_samples")) return false;
         int n_fs = 0;
-        if (!(in >> n_fs)) return false;
+        if (!(in >> n_fs) || !count_ok(n_fs)) return false;
 
         if (file_ver > 1) {
             if (!expect_word(in, "KernelTime")) return false;
@@ -490,7 +505,7 @@ bool ProfileData::load_lsd(const std::filesystem::path& path) {
             FunctionSample& fs = *order;
             if (!expect_word(in, "Callers")) return false;
             int n_callers = 0;
-            if (!(in >> n_callers)) return false;
+            if (!(in >> n_callers) || !count_ok(n_callers)) return false;
             skip_rest_of_line(in);
             for (int nc = 0; nc < n_callers; ++nc) {
                 std::string cname;
@@ -518,7 +533,7 @@ bool ProfileData::load_lsd(const std::filesystem::path& path) {
             for (auto& c : fs.callgraph) {
                 if (!expect_word(in, "Callees")) return false;
                 int n_callees = 0;
-                if (!(in >> n_callees)) return false;
+                if (!(in >> n_callees) || !count_ok(n_callees)) return false;
                 for (int k = 0; k < n_callees; ++k) {
                     int cnt = 0, ord = 0;
                     if (!(in >> cnt >> ord)) return false;
@@ -534,7 +549,7 @@ bool ProfileData::load_lsd(const std::filesystem::path& path) {
 
         if (!expect_word(in, "Files")) return false;
         int n_files = 0;
-        if (!(in >> n_files)) return false;
+        if (!(in >> n_files) || !count_ok(n_files)) return false;
         skip_rest_of_line(in);
         for (int nf = 0; nf < n_files; ++nf) {
             std::string file_name;
@@ -543,7 +558,7 @@ bool ProfileData::load_lsd(const std::filesystem::path& path) {
             fli.file_name = file_name;
             if (!expect_word(in, "Lines")) return false;
             int n_lines = 0;
-            if (!(in >> n_lines)) return false;
+            if (!(in >> n_lines) || !count_ok(n_lines)) return false;
             fli.line_samples.resize(static_cast<size_t>(n_lines));
             for (int l = 0; l < n_lines; ++l) {
                 if (!(in >> fli.line_samples[static_cast<size_t>(l)].sample_count)) return false;
@@ -554,7 +569,7 @@ bool ProfileData::load_lsd(const std::filesystem::path& path) {
         if (file_ver > 2) {
             if (!expect_word(in, "Top-of-stack-IP-samples")) return false;
             int n_ip = 0;
-            if (!(in >> n_ip)) return false;
+            if (!(in >> n_ip) || !count_ok(n_ip)) return false;
             for (int j = 0; j < n_ip; ++j) {
                 uint64_t addr = 0;
                 int samples = 0;
@@ -567,7 +582,7 @@ bool ProfileData::load_lsd(const std::filesystem::path& path) {
     if (file_ver > 2) {
         if (!expect_word(in, "Memory_dumps")) return false;
         int n_dumps = 0;
-        if (!(in >> n_dumps)) return false;
+        if (!(in >> n_dumps) || !count_ok(n_dumps)) return false;
         for (int i = 0; i < n_dumps; ++i) {
             if (!expect_word(in, "Name")) return false;
             if (in.peek() == ' ') in.get();

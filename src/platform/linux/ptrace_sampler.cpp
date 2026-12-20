@@ -169,7 +169,10 @@ bool PtraceSampler::run(const ProfilerSettings& settings,
             } else if (r == tid && !WIFSTOPPED(st)) {
                 continue; // exited and reaped
             }
-            if (ptrace(PTRACE_DETACH, tid, 0, 0) != 0 && errno != ESRCH) {
+            // The stop collected may be a signal on its way to the thread rather
+            // than our interrupt: the detach delivers it, or it would be lost.
+            const long forward = signal_to_forward_on_resume(st);
+            if (ptrace(PTRACE_DETACH, tid, 0, reinterpret_cast<void*>(forward)) != 0 && errno != ESRCH) {
                 undetached_tids.push_back(tid);
             }
         }

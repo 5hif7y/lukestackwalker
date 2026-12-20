@@ -26,7 +26,7 @@ The Win32 sources, projects and binaries now live in `legacy/win32/` (see its RE
 
 ```bash
 # Dependencies
-sudo pacman -S --needed cmake ninja pkgconf elfutils graphviz libx11 freetype2 harfbuzz
+sudo pacman -S --needed cmake ninja pkgconf elfutils graphviz libx11 libxext freetype2 harfbuzz
 
 # Configure, build, and run automated tests (perf_event_open + ptrace + core I/O)
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release

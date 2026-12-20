@@ -55,17 +55,20 @@ size_t ring_data_pages(size_t stack_bytes) {
 }
 
 struct RingBuf {
+    pid_t tid = 0;
     int fd = -1;
     void* base = MAP_FAILED;
     size_t mmap_len = 0;
     size_t data_size = 0; // power of 2
     size_t page_size = 4096;
 
-    bool init(int event_fd, size_t max_data_pages) {
+    // Takes event_fd, closed with the ring even when init fails. min_data_pages:
+    // the smallest ring worth having, one that holds a sample or two.
+    bool init(int event_fd, size_t max_data_pages, size_t min_data_pages) {
         fd = event_fd;
         page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
         // Step down power-of-two ring size to stay within /proc/sys/kernel/perf_event_mlock_kb
-        for (size_t pages = max_data_pages; pages >= 2; pages /= 2) {
+        for (size_t pages = max_data_pages; pages >= std::max<size_t>(min_data_pages, 2); pages /= 2) {
             data_size = pages * page_size;
             mmap_len = page_size + data_size;
             base = mmap(nullptr, mmap_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
@@ -184,6 +187,12 @@ bool PerfEventSampler::run(const ProfilerSettings& settings,
     attr.sample_regs_user = kX86_64RegsMask;
     const int stack_bytes = settings.stack_copy_or(kStackSampleBytes);
     const size_t ring_pages = ring_data_pages(static_cast<size_t>(stack_bytes));
+    // Two samples at least: a smaller ring loses every sample of its thread.
+    size_t ring_pages_min = 2;
+    {
+        const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+        while (ring_pages_min * page < 2 * (static_cast<size_t>(stack_bytes) + 512) && ring_pages_min < ring_pages) ring_pages_min *= 2;
+    }
     attr.sample_stack_user = static_cast<uint32_t>(stack_bytes);
     attr.exclude_kernel = settings.include_kernel ? 0 : 1;
     attr.exclude_hv = 1;
@@ -207,15 +216,16 @@ bool PerfEventSampler::run(const ProfilerSettings& settings,
 
     auto attach_tid = [&](pid_t tid, bool enable_now) -> bool {
         if (attached_tids.count(tid)) return true;
+        // Still a thread of the target: a tid read from a fork record or /proc
+        // may have ended and been given to another process since.
+        if (tid != target_pid && access(("/proc/" + std::to_string(target_pid) + "/task/" + std::to_string(tid)).c_str(), F_OK) != 0) return false;
         perf_event_attr tattr = attr;
         tattr.disabled = enable_now ? 0 : 1;
         int fd = sys_perf_event_open(&tattr, tid, -1, -1, PERF_FLAG_FD_CLOEXEC);
         if (fd < 0) return false;
         auto rb = std::make_unique<RingBuf>();
-        if (!rb->init(fd, ring_pages)) {
-            close(fd);
-            return false;
-        }
+        rb->tid = tid;
+        if (!rb->init(fd, ring_pages, ring_pages_min)) return false; // rb closes fd
         rings.push_back(std::move(rb));
         attached_tids.insert(tid);
         return true;
@@ -279,7 +289,11 @@ bool PerfEventSampler::run(const ProfilerSettings& settings,
 
     // Load initial modules & debug info via libdwfl + libdebuginfod
     SymbolResolver resolver;
-    resolver.init_for_process(target_pid, settings, progress, log);
+    if (!resolver.init_for_process(target_pid, settings, progress, log)) {
+        cleanup_child();
+        progress.finished_sampling = true;
+        return false;
+    }
     if (progress.finished_sampling.load()) {
         cleanup_child();
         return false;
@@ -306,6 +320,9 @@ bool PerfEventSampler::run(const ProfilerSettings& settings,
     // after the drain, which walks the rings, instead of at the next scan of
     // /proc, so a thread that lives a few ms is sampled too.
     std::vector<pid_t> forked_tids;
+    // Threads that ended (PERF_RECORD_EXIT): their rings go once drained, so
+    // short-lived threads do not keep fds and locked memory to the end.
+    std::vector<pid_t> exited_tids;
 
     auto drain_one = [&](RingBuf& rb) {
         auto* meta = static_cast<perf_event_mmap_page*>(rb.base);
@@ -333,6 +350,14 @@ bool PerfEventSampler::run(const ProfilerSettings& settings,
                     std::memcpy(&fpid, p, 4);
                     std::memcpy(&ftid, p + 8, 4);
                     if (static_cast<pid_t>(fpid) == target_pid) forked_tids.push_back(static_cast<pid_t>(ftid));
+                }
+            } else if (hdr.type == PERF_RECORD_EXIT) {
+                if (p + 16 <= end) {
+                    uint32_t epid = 0, etid = 0;
+                    std::memcpy(&epid, p, 4);
+                    std::memcpy(&etid, p + 8, 4);
+                    if (static_cast<pid_t>(epid) == target_pid && static_cast<pid_t>(etid) != target_pid)
+                        exited_tids.push_back(static_cast<pid_t>(etid));
                 }
             } else if (hdr.type == PERF_RECORD_LOST) {
                 if (p + 16 <= end) {
@@ -431,6 +456,15 @@ bool PerfEventSampler::run(const ProfilerSettings& settings,
 
     auto drain_all = [&]() {
         for (size_t i = 0; i < rings.size(); ++i) drain_one(*rings[i]);
+        for (pid_t tid : exited_tids) {
+            for (size_t i = 0; i < rings.size(); ++i) {
+                if (rings[i]->tid != tid) continue;
+                rings.erase(rings.begin() + static_cast<std::ptrdiff_t>(i));
+                attached_tids.erase(tid);
+                break;
+            }
+        }
+        exited_tids.clear();
         for (pid_t tid : forked_tids) attach_tid(tid, !currently_paused);
         forked_tids.clear();
     };
