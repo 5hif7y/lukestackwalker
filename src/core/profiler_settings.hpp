@@ -47,11 +47,15 @@ struct ProfilerSettings {
     ProfilerSettings();
 
     bool save_as(const std::filesystem::path& path);
+    // Loads path in place of these settings; a file that does not parse leaves them as they were.
     bool load(const std::filesystem::path& path);
     std::string do_abbreviations(std::string input) const;
 
     bool operator==(const ProfilerSettings& rhs) const;
     bool operator!=(const ProfilerSettings& rhs) const { return !(*this == rhs); }
+
+private:
+    bool read(const std::filesystem::path& path);
 };
 
 } // namespace lukesw

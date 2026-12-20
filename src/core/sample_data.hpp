@@ -151,11 +151,15 @@ public:
     void sort_all_threads();
     void produce_display_data();
 
+    // Loads path in place of what this holds; on failure this is left as it was.
     bool load_lsd(const std::filesystem::path& path);
     // Writes folded_stacks of every thread, a line "tid <tid>;<path> <samples>" each,
     // for flamegraph.pl, inferno or speedscope. Returns the lines written, -1 on error.
     int save_folded(const std::filesystem::path& path) const;
     bool save_lsd(const std::filesystem::path& path);
+
+private:
+    bool read_lsd(const std::filesystem::path& path);
 };
 
 } // namespace lukesw
