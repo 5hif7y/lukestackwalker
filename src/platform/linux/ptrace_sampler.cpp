@@ -107,6 +107,16 @@ int signal_to_forward_on_resume(int wait_status) {
     return sig;
 }
 
+// The thread a traced thread just created, when the stop in wait_status is the
+// PTRACE_EVENT_CLONE of PTRACE_O_TRACECLONE: the kernel traces it already, and it
+// starts in a stop of its own that someone has to resume. 0 for any other stop.
+pid_t cloned_thread(pid_t tid, int wait_status) {
+    if (!WIFSTOPPED(wait_status) || (wait_status >> 16) != PTRACE_EVENT_CLONE) return 0;
+    unsigned long born = 0;
+    if (ptrace(PTRACE_GETEVENTMSG, tid, 0, &born) != 0) return 0;
+    return static_cast<pid_t>(born);
+}
+
 } // namespace
 
 bool PtraceSampler::run(const ProfilerSettings& settings,
@@ -156,7 +166,14 @@ bool PtraceSampler::run(const ProfilerSettings& settings,
     std::vector<pid_t> undetached_tids;
 
     auto detach_all = [&]() {
-        for (pid_t tid : seized_tids) {
+        // A stop collected here can be the clone of a thread we have not seen
+        // yet, traced already: it goes to the list too, or it would stay stopped.
+        std::vector<pid_t> pending(seized_tids.begin(), seized_tids.end());
+        std::set<pid_t> done;
+        while (!pending.empty()) {
+            const pid_t tid = pending.back();
+            pending.pop_back();
+            if (!done.insert(tid).second) continue;
             int st = 0;
             pid_t r = waitpid(tid, &st, __WALL | WNOHANG);
             if (r == 0) {
@@ -169,6 +186,7 @@ bool PtraceSampler::run(const ProfilerSettings& settings,
             } else if (r == tid && !WIFSTOPPED(st)) {
                 continue; // exited and reaped
             }
+            if (const pid_t born = cloned_thread(tid, st)) pending.push_back(born);
             // The stop collected may be a signal on its way to the thread rather
             // than our interrupt: the detach delivers it, or it would be lost.
             const long forward = signal_to_forward_on_resume(st);
@@ -268,7 +286,10 @@ bool PtraceSampler::run(const ProfilerSettings& settings,
 
     auto seize_tid = [&](pid_t tid) -> bool {
         if (seized_tids.count(tid)) return true;
-        if (ptrace(PTRACE_SEIZE, tid, 0, 0) != 0) {
+        // TRACECLONE: the threads it creates are traced from their first
+        // instruction, so a short one is sampled too, which the refresh of the
+        // list every 100 ms would miss.
+        if (ptrace(PTRACE_SEIZE, tid, 0, reinterpret_cast<void*>(static_cast<uintptr_t>(PTRACE_O_TRACECLONE))) != 0) {
             return false;
         }
         seized_tids.insert(tid);
@@ -311,6 +332,28 @@ bool PtraceSampler::run(const ProfilerSettings& settings,
     bool currently_paused = false;
     bool target_exited = false;
     std::vector<uint8_t> stack_copy(static_cast<size_t>(settings.stack_copy_or(kStackCopyBytes)));
+
+    // Resumes the threads stopped without our interrupt: a thread that created
+    // another waits at its PTRACE_EVENT_CLONE until we collect it, the new one
+    // at its first stop. Between sweeps, so neither waits for the next one.
+    auto serve_stops = [&]() {
+        std::vector<pid_t> tids(seized_tids.begin(), seized_tids.end());
+        for (pid_t tid : tids) {
+            int st = 0;
+            const pid_t r = waitpid(tid, &st, __WALL | WNOHANG);
+            if (r == 0) continue;
+            if (r < 0 || WIFEXITED(st) || WIFSIGNALED(st)) {
+                if (r == tid || errno == ECHILD) seized_tids.erase(tid);
+                continue;
+            }
+            if (!WIFSTOPPED(st)) continue;
+            if (const pid_t born = cloned_thread(tid, st)) seized_tids.insert(born);
+            const long forward = signal_to_forward_on_resume(st);
+            if (ptrace(PTRACE_CONT, tid, 0, reinterpret_cast<void*>(forward)) != 0 && errno == ESRCH) {
+                seized_tids.erase(tid);
+            }
+        }
+    };
 
     while (!progress.finished_sampling.load()) {
         bool want_pause = progress.sampling_paused.load();
@@ -365,6 +408,8 @@ bool PtraceSampler::run(const ProfilerSettings& settings,
                     continue; // timed out waiting for interrupt
                 }
             }
+
+            if (const pid_t born = cloned_thread(tid, st)) seized_tids.insert(born);
 
             // Copy only what the unwinder reads, then resume the thread at once.
             user_regs_struct regs{};
@@ -439,10 +484,20 @@ bool PtraceSampler::run(const ProfilerSettings& settings,
             break;
         }
 
-        const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::steady_clock::now() - sweep_begin).count();
-        if (elapsed_us < period_us) {
-            std::this_thread::sleep_for(std::chrono::microseconds(period_us - elapsed_us));
+        // Waits out the period; when it is long, a millisecond at a time,
+        // resuming the threads that stopped at a clone meanwhile.
+        for (;;) {
+            const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - sweep_begin).count();
+            const int64_t left_us = period_us - elapsed_us;
+            if (left_us <= 0) break;
+            if (left_us <= 1000) {
+                std::this_thread::sleep_for(std::chrono::microseconds(left_us));
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            serve_stops();
+            if (progress.finished_sampling.load()) break;
         }
     }
 

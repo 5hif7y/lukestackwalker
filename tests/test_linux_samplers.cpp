@@ -109,6 +109,34 @@ static void run_backend_suite(lukesw::SamplingBackend kind, const char* tag, int
     }
 }
 
+// Threads of 15 ms, one after another: ptrace traces each as it is created
+// (PTRACE_O_TRACECLONE), where finding them in /proc every 100 ms would see
+// one in seven at most.
+static void run_short_threads(lukesw::SamplingBackend kind, const char* tag) {
+    lukesw::ProfilerSettings ps;
+    ps.attach_to_process = false;
+    ps.executable = TEST_TARGET_BIN;
+    ps.command_line_args = "short";
+    ps.sampling_start_delay = 0;
+    ps.sampling_time = 1;
+    ps.sample_freq_hz = 250;
+    ps.sample_depth = 0;
+    ps.use_debuginfod = false;
+    ps.backend = kind;
+
+    auto backend = lukesw::create_sampler_backend(kind);
+    lukesw::SamplingProgress prog;
+    lukesw::ProfileData profile;
+    auto log_cb = [tag](bool err, const std::string& msg) {
+        std::fprintf(err ? stderr : stdout, "[%s] %s\n", tag, msg.c_str());
+    };
+    const bool ok = backend->run(ps, 0, prog, profile, log_cb);
+    CHECK(ok, (std::string(tag) + ": run succeeds on a target of short threads").c_str());
+    // Over a second about 60 threads live; the main one is sampled too.
+    const size_t threads = profile.thread_samples.size();
+    CHECK(threads >= 25, (std::string(tag) + ": sampled most short threads (" + std::to_string(threads) + ")").c_str());
+}
+
 int main() {
     if (const char* why = sampling_forbidden()) {
         std::printf("skipped: %s\n", why);
@@ -131,6 +159,8 @@ int main() {
     // The largest copy perf takes: the ring grows with it and still keeps every sample.
     run_backend_suite(lukesw::SamplingBackend::PerfEvent, "perf_event_open@64KiB", 999, 50, lukesw::ProfilerSettings::STACK_COPY_MAX);
     run_backend_suite(lukesw::SamplingBackend::Ptrace, "ptrace+libdwfl", 250, 30);
+    run_short_threads(lukesw::SamplingBackend::PerfEvent, "perf_event_open short threads");
+    run_short_threads(lukesw::SamplingBackend::Ptrace, "ptrace short threads");
 
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

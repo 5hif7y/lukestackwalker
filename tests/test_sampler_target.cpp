@@ -2,6 +2,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -30,7 +31,22 @@ __attribute__((noinline)) void worker_entry() {
     }
 }
 
-int main() {
+// Threads that live a few milliseconds each, one after another: a sampler has
+// to trace them as they are created to sample more than a few.
+__attribute__((noinline)) void short_entry() {
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(15);
+    while (std::chrono::steady_clock::now() < end) burn_alpha(2000);
+}
+
+int main(int argc, char** argv) {
+    if (argc > 1 && std::string(argv[1]) == "short") {
+        const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+        while (std::chrono::steady_clock::now() < end) {
+            std::thread t(short_entry);
+            t.join();
+        }
+        return 0;
+    }
     std::thread t1(worker_entry);
     std::thread t2(worker_entry);
     std::this_thread::sleep_for(std::chrono::seconds(4));
