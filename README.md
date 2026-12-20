@@ -29,7 +29,7 @@ The sampler tests need `perf_event_open` and `ptrace`; where the system forbids 
 
 ```bash
 ./build/lukesw-profiler --exe /path/to/program --time 5 --backend perf -out run.lsd --folded run.folded
-./build/lukesw-gui   # File > Load Profile Data... opens run.lsd
+./build/lukesw-gui run.lsd   # or a .lsp; File > Load Profile Data... from the window
 ```
 
 Ctrl+C stops sampling and saves what was sampled. `docs/ARCHITECTURE.md` describes the layers,
