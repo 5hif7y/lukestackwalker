@@ -178,10 +178,15 @@ std::vector<MemoryMapEntry> read_process_maps(pid_t pid) {
 
 int process_elf_class(pid_t pid) {
     std::ifstream exe("/proc/" + std::to_string(pid) + "/exe", std::ios::binary);
-    unsigned char ident[5]{};
-    if (!exe.read(reinterpret_cast<char*>(ident), sizeof(ident))) return 0;
-    if (ident[0] != 0x7f || ident[1] != 'E' || ident[2] != 'L' || ident[3] != 'F') return 0;
-    return ident[4] == 1 ? 32 : ident[4] == 2 ? 64 : 0; // EI_CLASS: ELFCLASS32, ELFCLASS64
+    unsigned char header[20]{};
+    if (!exe.read(reinterpret_cast<char*>(header), sizeof(header))) return 0;
+    if (header[0] != 0x7f || header[1] != 'E' || header[2] != 'L' || header[3] != 'F') return 0;
+    // The registers say it, not EI_CLASS alone: an x32 program is ELFCLASS32
+    // but runs on the registers of x86-64 (EM_X86_64), as perf reports it.
+    const int machine = header[18] | header[19] << 8; // e_machine, little-endian
+    if (machine == 3) return 32;  // EM_386
+    if (machine == 62) return 64; // EM_X86_64, x32 included
+    return 0;
 }
 
 bool read_remote_memory(pid_t pid, uint64_t addr, void* buf, size_t len, size_t* bytes_read) {

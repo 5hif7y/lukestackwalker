@@ -7,6 +7,8 @@
 #include <cstdio>
 #include <fstream>
 #include <iterator>
+#include <sstream>
+#include <string>
 #include <filesystem>
 
 static int checks = 0, failures = 0;
@@ -136,6 +138,27 @@ int main() {
         CHECK(lines_at != std::string::npos && !pd2.load_lsd(cut_path), "a negative count does not load");
         std::ofstream(cut_path) << "Luke_Stackwalker_Data_(LSD)_file_version 99\n";
         CHECK(!pd2.load_lsd(cut_path), "a version from the future does not load");
+        // A function whose max_line is past any source: refused, not looped over for billions.
+        {
+            std::istringstream lines(text);
+            std::string out, line;
+            int at = -1, n = 0;
+            while (std::getline(lines, line)) {
+                // A value a line: the three times, the name, file and module, the count, then max_line.
+                if (line.rfind("Function_samples", 0) == 0 && at < 0) at = n + 8;
+                if (n == at) line = "2147483647";
+                out += line + "\n";
+                ++n;
+            }
+            std::ofstream(cut_path) << out;
+            CHECK(at > 0 && !pd2.load_lsd(cut_path), "a max_line past any source does not load");
+        }
+        // A count of lines larger than the file: refused once the values run out.
+        {
+            const size_t lines_at = text.find("Lines ");
+            std::ofstream(cut_path) << text.substr(0, lines_at) << "Lines 99999999\n1 2 3\n";
+            CHECK(lines_at != std::string::npos && !pd2.load_lsd(cut_path), "a count past the values does not load");
+        }
         std::filesystem::remove(cut_path);
     }
     std::filesystem::remove(lsd_path);

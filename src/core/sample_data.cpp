@@ -428,7 +428,11 @@ bool ProfileData::load_lsd(const std::filesystem::path& path) {
     // Into a profile of its own: the views point into this one, and a file
     // that fails half way must not leave them pointing at freed data.
     ProfileData loaded;
-    if (!loaded.read_lsd(path)) return false;
+    try {
+        if (!loaded.read_lsd(path)) return false;
+    } catch (const std::exception&) {
+        return false; // bad_alloc of a file that asks for more than there is, among others
+    }
     *this = std::move(loaded);
     produce_display_data();
     return true;
@@ -437,6 +441,15 @@ bool ProfileData::load_lsd(const std::filesystem::path& path) {
 // The largest count a file may give: a damaged count fails the load instead
 // of asking for memory it cannot have.
 static bool count_ok(int n) { return n >= 0 && n <= 100000000; }
+
+// The lines of a function as a file gives them: none (no line known), or
+// 1 <= min <= max within a source file of reasonable size. A damaged max_line
+// would make every loop over the lines of the function run for billions.
+static constexpr int kMaxSourceLine = 10000000;
+static bool lines_ok(int min_line, int max_line) {
+    if (max_line == -1 && min_line == std::numeric_limits<int>::max()) return true;
+    return min_line >= 1 && min_line <= max_line && max_line <= kMaxSourceLine;
+}
 
 bool ProfileData::read_lsd(const std::filesystem::path& path) {
     clear();
@@ -497,6 +510,7 @@ bool ProfileData::read_lsd(const std::filesystem::path& path) {
             fs.file_name = srcfile;
             fs.module_name = mod;
             if (!(in >> fs.sample_count >> fs.max_line >> fs.min_line)) return false;
+            if (!lines_ok(fs.min_line, fs.max_line)) return false;
             if (file_ver > 4 && !(in >> fs.inclusive_count)) return false;
             skip_rest_of_line(in);
         }
@@ -559,9 +573,11 @@ bool ProfileData::read_lsd(const std::filesystem::path& path) {
             if (!expect_word(in, "Lines")) return false;
             int n_lines = 0;
             if (!(in >> n_lines) || !count_ok(n_lines)) return false;
-            fli.line_samples.resize(static_cast<size_t>(n_lines));
+            // Grown as the values are read: a count alone does not reserve memory.
             for (int l = 0; l < n_lines; ++l) {
-                if (!(in >> fli.line_samples[static_cast<size_t>(l)].sample_count)) return false;
+                int count = 0;
+                if (!(in >> count)) return false;
+                fli.line_samples.emplace_back().sample_count = count;
             }
             skip_rest_of_line(in);
         }

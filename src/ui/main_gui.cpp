@@ -514,9 +514,10 @@ void app_select_caller(AppState& app, Caller* caller) {
         auto it = app.profile.displayed->line_samples.find(fs->file_name);
         int best_sc = 0;
         if (it != app.profile.displayed->line_samples.end()) {
-            for (int l = std::max(1, fs->min_line); l <= fs->max_line; ++l) {
-                if (static_cast<size_t>(l) < it->second.line_samples.size() &&
-                    it->second.line_samples[static_cast<size_t>(l)].sample_count > best_sc) {
+            // Only the lines the file has: a max_line past them reads nothing.
+            const int last = std::min(fs->max_line, static_cast<int>(it->second.line_samples.size()) - 1);
+            for (int l = std::max(1, fs->min_line); l <= last; ++l) {
+                if (it->second.line_samples[static_cast<size_t>(l)].sample_count > best_sc) {
                     best_sc = it->second.line_samples[static_cast<size_t>(l)].sample_count;
                     target_line = l;
                 }
