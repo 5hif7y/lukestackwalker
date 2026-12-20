@@ -32,8 +32,9 @@ program and unwinds and disassembles it as such. The tests sample an i386 target
 compiler builds one with `-m32` (no 32-bit libraries needed).
 
 It also builds for a 32-bit system (Arch Linux 32 and the like, `i686` in the PKGBUILD).
-`tests/check_i386.sh build` compiles every source for i386 from a 64-bit system; running it on
-a 32-bit one is not tested yet.
+`tests/check_i386.sh build` compiles every source for i386 from a 64-bit system and, with clang,
+lists what loses bits only there (`-Wshorten-64-to-32`); running it on a 32-bit one is not tested
+yet.
 
 ## Use
 

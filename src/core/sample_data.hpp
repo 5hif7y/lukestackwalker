@@ -68,18 +68,20 @@ struct CallKey {
     const Caller* to;
     bool operator==(const CallKey&) const = default;
 };
+// The golden ratio of the hash combine in the width of size_t: 32 bits on i386.
+inline constexpr size_t kHashGolden = sizeof(size_t) == 8 ? static_cast<size_t>(0x9e3779b97f4a7c15ull) : static_cast<size_t>(0x9e3779b9u);
 struct CallerKeyHash {
     size_t operator()(const CallerKey& k) const noexcept {
         size_t h = std::hash<const void*>{}(k.top);
-        h ^= std::hash<const void*>{}(k.function) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
-        h ^= std::hash<int>{}(k.line) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+        h ^= std::hash<const void*>{}(k.function) + kHashGolden + (h << 6) + (h >> 2);
+        h ^= std::hash<int>{}(k.line) + kHashGolden + (h << 6) + (h >> 2);
         return h;
     }
 };
 struct CallKeyHash {
     size_t operator()(const CallKey& k) const noexcept {
         size_t h = std::hash<const void*>{}(k.from);
-        return h ^ (std::hash<const void*>{}(k.to) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2));
+        return h ^ (std::hash<const void*>{}(k.to) + kHashGolden + (h << 6) + (h >> 2));
     }
 };
 
