@@ -306,6 +306,16 @@ bool PerfEventSampler::run(const ProfilerSettings& settings,
     }
     // The code views decode the instructions of an i386 target as 32-bit code.
     out_profile.samples_are_from_x86 = resolver.target_is_32();
+#if defined(__i386__)
+    // A 32-bit profiler sees a 64-bit program through 32 bits: its registers
+    // and its addresses would be cut. It says so instead of sampling garbage.
+    if (!resolver.target_is_32()) {
+        emit(true, "This build of the profiler is 32-bit: it profiles 32-bit programs only.");
+        cleanup_child();
+        progress.finished_sampling = true;
+        return false;
+    }
+#endif
     if (progress.finished_sampling.load()) {
         cleanup_child();
         return false;
