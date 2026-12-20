@@ -3,8 +3,33 @@
 #include "core/profiler_settings.hpp"
 #include "core/sample_data.hpp"
 #include "platform/sampler_backend.hpp"
+#include <cerrno>
 #include <cstdio>
+#include <fstream>
+#include <linux/perf_event.h>
 #include <string>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+// ctest reads this exit code as "skipped" (SKIP_RETURN_CODE in CMakeLists.txt).
+static constexpr int kSkipped = 77;
+
+// Whether this system lets the test sample at all: perf_event_paranoid and
+// Yama's ptrace_scope can forbid it, as in a clean chroot or a container.
+static const char* sampling_forbidden() {
+    perf_event_attr attr{};
+    attr.size = sizeof(attr);
+    attr.type = PERF_TYPE_SOFTWARE;
+    attr.config = PERF_COUNT_SW_CPU_CLOCK;
+    attr.exclude_kernel = 1;
+    const long fd = syscall(SYS_perf_event_open, &attr, 0, -1, -1, 0);
+    if (fd < 0 && (errno == EACCES || errno == EPERM)) return "perf_event_open is not allowed (perf_event_paranoid)";
+    if (fd >= 0) close(static_cast<int>(fd));
+    std::ifstream scope("/proc/sys/kernel/yama/ptrace_scope");
+    int level = 0;
+    if (scope >> level && level >= 3) return "ptrace is disabled (yama/ptrace_scope 3)";
+    return nullptr;
+}
 
 static int checks = 0, failures = 0;
 #define CHECK(cond, msg) do { checks++; if (!(cond)) { failures++; std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, (msg)); } } while (0)
@@ -85,6 +110,10 @@ static void run_backend_suite(lukesw::SamplingBackend kind, const char* tag, int
 }
 
 int main() {
+    if (const char* why = sampling_forbidden()) {
+        std::printf("skipped: %s\n", why);
+        return kSkipped;
+    }
     auto procs = lukesw::enumerate_processes();
     CHECK(!procs.empty(), "enumerate_processes returns running processes");
 

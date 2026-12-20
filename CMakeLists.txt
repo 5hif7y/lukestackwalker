@@ -100,5 +100,7 @@ if(LUKESW_BUILD_TESTS)
             TEST_TARGET_BIN="$<TARGET_FILE:test_sampler_target>"
         )
         add_test(NAME test_linux_samplers COMMAND test_linux_samplers)
+        # Without perf or ptrace permissions (a clean chroot) the test says why and skips.
+        set_tests_properties(test_linux_samplers PROPERTIES SKIP_RETURN_CODE 77)
     endif()
 endif()
