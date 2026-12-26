@@ -6,14 +6,17 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <list>
 #include <string>
 
 namespace {
 
 const char* const kUsage =
     "Usage: lukesw-profiler [-in project.lsp] -out profile.lsd [-pid PID | --exe PATH [--args \"...\"]]\n"
-    "                       [--time SECONDS] [--freq HZ] [--backend perf|ptrace] [--folded stacks.folded]\n"
-    "                       [--stack-bytes 1024..65528]\n"
+    "                       [--time SECONDS] [--freq HZ] [--backend cpu|wall] [--folded stacks.folded]\n"
+    "                       [--stack-bytes 1024..65528] [--symbols DIR]... [--cwd DIR]\n"
+    "--backend cpu samples the threads that run, wall every thread, waiting ones included\n"
+    "(on Linux also by the name of what does it: perf and ptrace).\n"
     "Ctrl+C stops sampling and saves what was sampled; a second Ctrl+C quits at once.\n";
 
 // What SIGINT stops: the sampling loops of the backends end when it is set.
@@ -39,11 +42,13 @@ int main(int argc, char* argv[]) {
     std::string backend_override;
     std::string out_folded;
     int stack_bytes = 0;
+    std::list<std::string> symbol_dirs;
+    std::string directory;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         static const char* const kTakesValue[] = {"-in", "--in", "-out", "--out", "-pid", "--pid", "--exe", "--args",
-                                                  "--time", "--freq", "--backend", "--folded", "--stack-bytes"};
+                                                  "--time", "--freq", "--backend", "--folded", "--stack-bytes", "--symbols", "--cwd"};
         bool takes_value = false;
         for (const char* name : kTakesValue) takes_value = takes_value || a == name;
         if (takes_value && i + 1 >= argc) {
@@ -72,6 +77,10 @@ int main(int argc, char* argv[]) {
                 std::fprintf(stderr, "Error: --stack-bytes is from 1024 to %d.\n", lukesw::ProfilerSettings::STACK_COPY_MAX);
                 return 1;
             }
+        } else if (a == "--cwd") {
+            directory = argv[++i];
+        } else if (a == "--symbols") {
+            symbol_dirs.push_back(argv[++i]);
         } else if (a == "--folded") {
             out_folded = argv[++i];
         } else if (a == "-h" || a == "--help") {
@@ -82,8 +91,10 @@ int main(int argc, char* argv[]) {
             return 1;
         }
     }
+    if (backend_override == "cpu") backend_override = "perf";
+    if (backend_override == "wall") backend_override = "ptrace";
     if (!backend_override.empty() && backend_override != "perf" && backend_override != "ptrace") {
-        std::fprintf(stderr, "Error: --backend is perf or ptrace, not '%s'.\n", backend_override.c_str());
+        std::fprintf(stderr, "Error: --backend is cpu (perf) or wall (ptrace), not '%s'.\n", backend_override.c_str());
         return 1;
     }
 
@@ -112,6 +123,8 @@ int main(int argc, char* argv[]) {
         ps.sampling_time = duration_s;
     }
     if (freq_hz > 0) ps.sample_freq_hz = freq_hz;
+    if (!directory.empty()) ps.current_directory = directory;
+    ps.debug_info_paths.insert(ps.debug_info_paths.end(), symbol_dirs.begin(), symbol_dirs.end());
     if (stack_bytes > 0) ps.stack_copy_bytes = stack_bytes;
     if (backend_override == "perf") ps.backend = lukesw::SamplingBackend::PerfEvent;
     else if (backend_override == "ptrace") ps.backend = lukesw::SamplingBackend::Ptrace;
@@ -133,10 +146,14 @@ int main(int argc, char* argv[]) {
     };
 
     g_progress = &prog;
+#ifdef _WIN32
+    std::signal(SIGINT, on_interrupt); // which the CRT resets: the second Ctrl+C takes the default action
+#else
     struct sigaction interrupt = {};
     interrupt.sa_handler = on_interrupt;
     interrupt.sa_flags = SA_RESETHAND; // the second Ctrl+C takes the default action
     sigaction(SIGINT, &interrupt, nullptr);
+#endif
     const bool ran = sampler->run(ps, pid, prog, data, log_cb);
     signal(SIGINT, SIG_DFL);
     g_progress = nullptr;

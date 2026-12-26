@@ -13,6 +13,8 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(LUKESW_BUILD_TESTS "Build unit and integration tests" ON)
 
+# The GUI is built on Linux; Windows builds the core, its sampler and the command line.
+if(NOT WIN32)
 # Configure libnativegui submodule (lean desktop GUI + FreeType/HarfBuzz)
 set(NATIVEGUI_FREETYPE ON CACHE BOOL "" FORCE)
 set(NATIVEGUI_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
@@ -41,15 +43,23 @@ get_target_property(nativegui_definitions nativegui INTERFACE_COMPILE_DEFINITION
 if(nativegui_definitions MATCHES "NATIVEGUI_GW_COMPAT")
     message(FATAL_ERROR "libnativegui exports the old GW_* symbols: NATIVEGUI_GW_COMPAT was ignored, update CMakeLists.txt")
 endif()
+endif()
 
 find_package(Threads REQUIRED)
-find_package(PkgConfig REQUIRED)
-pkg_check_modules(ELFUTILS REQUIRED IMPORTED_TARGET libdw libelf libdebuginfod)
-pkg_check_modules(GRAPHVIZ REQUIRED IMPORTED_TARGET libgvc libcgraph)
+if(NOT WIN32)
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(ELFUTILS REQUIRED IMPORTED_TARGET libdw libelf libdebuginfod)
+    pkg_check_modules(GRAPHVIZ REQUIRED IMPORTED_TARGET libgvc libcgraph)
+endif()
+if(MSVC)
+    add_compile_options(/utf-8 /permissive-)
+    add_compile_definitions(_CRT_SECURE_NO_WARNINGS UNICODE _UNICODE)
+endif()
 
 # Zydis disassembler (bundled MIT-licensed C amalgamation)
 add_library(zydis STATIC Zydis/Zydis.c)
 target_include_directories(zydis PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/Zydis)
+target_compile_definitions(zydis PUBLIC ZYDIS_STATIC_BUILD ZYCORE_STATIC_BUILD)
 if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(zydis PRIVATE -w)
 endif()
@@ -61,12 +71,35 @@ add_library(lukesw_core STATIC
     src/core/sample_data.cpp
     src/core/disassembler.cpp
     src/core/app_config.cpp
-    src/core/callgraph_layout.cpp
+    src/platform/sampler_backend.cpp
 )
 target_include_directories(lukesw_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(lukesw_core PUBLIC zydis PkgConfig::GRAPHVIZ)
+target_link_libraries(lukesw_core PUBLIC zydis)
+if(TARGET PkgConfig::GRAPHVIZ)
+    target_sources(lukesw_core PRIVATE src/core/callgraph_layout.cpp)
+    target_link_libraries(lukesw_core PUBLIC PkgConfig::GRAPHVIZ)
+    target_compile_definitions(lukesw_core PUBLIC LUKESW_HAS_GRAPHVIZ)
+endif()
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(lukesw_core PRIVATE -Wall -Wextra -Wpedantic)
+elseif(MSVC)
+    target_compile_options(lukesw_core PRIVATE /W4)
+endif()
+
+# Windows profiling backend (SuspendThread + dbghelp)
+if(WIN32)
+    add_library(lukesw_windows STATIC
+        src/platform/windows/suspend_sampler.cpp
+        src/platform/windows/win32_util.cpp
+    )
+    target_link_libraries(lukesw_windows PUBLIC lukesw_core Threads::Threads dbghelp winmm)
+    if(MSVC)
+        target_compile_options(lukesw_windows PRIVATE /W4)
+    endif()
+
+    add_executable(lukesw-profiler src/cli/main_cli.cpp src/platform/windows/utf8.manifest)
+    target_link_libraries(lukesw-profiler PRIVATE lukesw_windows)
+    install(TARGETS lukesw-profiler RUNTIME DESTINATION bin)
 endif()
 
 # Linux profiling backend (perf_event_open + ptrace + libdwfl + libdebuginfod)
@@ -107,6 +140,27 @@ if(LUKESW_BUILD_TESTS)
     add_executable(test_core_io tests/test_core_io.cpp)
     target_link_libraries(test_core_io PRIVATE lukesw_core)
     add_test(NAME test_core_io COMMAND test_core_io)
+
+    if(TARGET lukesw_windows)
+        # Optimised as a program that ships is, with its .pdb.
+        add_executable(test_sampler_target_win tests/test_sampler_target_win.cpp)
+        target_link_libraries(test_sampler_target_win PRIVATE Threads::Threads)
+        if(MSVC)
+            target_compile_options(test_sampler_target_win PRIVATE /O2 /Ob0 /Zi)
+            target_link_options(test_sampler_target_win PRIVATE /DEBUG /INCREMENTAL:NO)
+        endif()
+        # A 64-bit configuration compiles no 32-bit program: one configured with
+        # -A Win32 (or the x86 tools) says here where it left its target.
+        set(LUKESW_TEST_TARGET32 "" CACHE FILEPATH "test_sampler_target_win.exe of a 32-bit build, sampled by the 64-bit tests")
+        add_executable(test_windows_sampler tests/test_windows_sampler.cpp src/platform/windows/utf8.manifest)
+        target_link_libraries(test_windows_sampler PRIVATE lukesw_windows)
+        target_compile_definitions(test_windows_sampler PRIVATE
+            TEST_TARGET_BIN="$<TARGET_FILE:test_sampler_target_win>"
+            TEST_TARGET32_BIN="${LUKESW_TEST_TARGET32}"
+        )
+        add_dependencies(test_windows_sampler test_sampler_target_win)
+        add_test(NAME test_windows_sampler COMMAND test_windows_sampler)
+    endif()
 
     if(TARGET lukesw_linux)
         add_executable(test_sampler_target tests/test_sampler_target.cpp)
