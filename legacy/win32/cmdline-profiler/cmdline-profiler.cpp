@@ -105,7 +105,7 @@ int _tmain(int argc, _TCHAR* argv[])
 	for (int i = 1; i < argc; i++) {
 		if (!_wcsicmp(argv[i], L"-in")) {
 			if (argc > i+1) {
-			  inputfile = argv[i+i];
+			  inputfile = argv[i+1];
 			  i++;
 			  continue;
 			}
