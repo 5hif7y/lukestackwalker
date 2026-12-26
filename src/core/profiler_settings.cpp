@@ -30,6 +30,14 @@ bool read_kv(std::istream& in, const std::string& expected_key, std::string& out
 } // namespace
 
 ProfilerSettings::ProfilerSettings() {
+#ifdef _WIN32
+    // No server by default: a request names the program profiled. Its .pdb is
+    // looked for where the program says and beside it.
+    if (const char* urls = std::getenv("LUKESW_SYMBOL_SERVER"); urls && *urls) debuginfod_urls = urls;
+    if (const char* local = std::getenv("LOCALAPPDATA"); local && *local) {
+        debuginfod_cache_path = std::string(local) + "\\lukestackwalker\\symbols";
+    }
+#else
     const char* urls = std::getenv("DEBUGINFOD_URLS");
     if (urls && *urls) debuginfod_urls = urls;
     else debuginfod_urls = "https://debuginfod.archlinux.org";
@@ -42,6 +50,7 @@ ProfilerSettings::ProfilerSettings() {
     } else {
         debuginfod_cache_path = "/tmp/debuginfod_client";
     }
+#endif
 }
 
 bool ProfilerSettings::save_as(const std::filesystem::path& path) {

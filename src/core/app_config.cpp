@@ -13,6 +13,12 @@ void AppConfig::add_mru(const std::string& path) {
 }
 
 std::filesystem::path AppConfig::default_path() {
+#ifdef _WIN32
+    if (const char* roaming = std::getenv("APPDATA"); roaming && *roaming) {
+        return std::filesystem::path(roaming) / "lukestackwalker" / "config.ini";
+    }
+    return std::filesystem::temp_directory_path() / "lukestackwalker-config.ini";
+#else
     if (const char* xdg = std::getenv("XDG_CONFIG_HOME"); xdg && *xdg) {
         return std::filesystem::path(xdg) / "lukestackwalker" / "config.ini";
     }
@@ -20,6 +26,7 @@ std::filesystem::path AppConfig::default_path() {
         return std::filesystem::path(home) / ".config" / "lukestackwalker" / "config.ini";
     }
     return std::filesystem::path("/tmp/lukestackwalker-config.ini");
+#endif
 }
 
 bool AppConfig::load(const std::filesystem::path& path) {

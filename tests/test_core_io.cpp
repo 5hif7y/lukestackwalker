@@ -220,6 +220,7 @@ int main() {
     CHECK(dis.max_samples == 3, "IP sample at 0x401004 matched disassembled instruction");
 
     // 5. Graphviz call graph layout
+#ifdef LUKESW_HAS_GRAPHVIZ
     lukesw::CallGraphLayout gl;
     auto* hot = pd.displayed->sorted_function_samples[0];
     CHECK(lukesw::build_callgraph_layout(hot, pd.displayed, ps, false, gl), "Graphviz dot layout succeeds");
@@ -231,6 +232,7 @@ int main() {
         if (nd.w < 20.0f || nd.h < 10.0f) nodes_sized = false;
     }
     CHECK(nodes_sized, "Graphviz nodes have non-zero width and height");
+#endif
 
     // 6. AppConfig roundtrip
     const auto cfg_path = std::filesystem::temp_directory_path() / "lukesw_test_cfg.ini";

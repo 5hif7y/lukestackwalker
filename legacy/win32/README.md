@@ -5,7 +5,8 @@ The original Win32 + wxWidgets sampler this fork started from, at
 sources, Visual Studio projects, the bundled Graphviz import libraries,
 redistributable DLLs, the installer script and the manual.
 
-It is kept for reference and is not built by CMake. `wizard.vcxproj` takes
+It is kept for reference and is not built by CMake: the sampler that builds
+on Windows today is `src/platform/windows/`. `wizard.vcxproj` takes
 Zydis from `../../Zydis`, shared with the Linux port; the rest of the
 paths are as they were. The Linux port lives in `src/` and builds with
 CMake (see `docs/ARCHITECTURE.md`).
